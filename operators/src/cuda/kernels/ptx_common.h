@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Portions match DefTruth/CUDA-Learn-Notes PTX and swizzle helpers (GPL-3.0).
+// See THIRD_PARTY_NOTICES.md for source revision and attribution.
 // PTX matrix-multiply helpers. The m16n16k16 operation is assembled from two m16n8k16 instructions.
 
 

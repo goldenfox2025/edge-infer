@@ -1,9 +1,19 @@
 # edge-infer
 
-A C++17/CUDA inference library for language models on NVIDIA devices, with
-shared prepared weights, independent bounded sessions and direct operators.
+An independently maintained C++17/CUDA inference library for language models
+on NVIDIA devices, with shared prepared weights, independent bounded sessions
+and direct operators.
 The maintained branch is `master`. The repository was previously named
 `LLM_infer`; its history is preserved.
+
+The primary maintainer is [goldenfox2025](https://github.com/goldenfox2025),
+responsible for the project's architecture, operator and runtime development,
+memory/session design, validation, and maintenance. The current implementation
+has its own architecture and roadmap. Development is maintained independently
+from the early Rust exercise repository.
+
+Licensed under [GNU GPL version 3](LICENSE). See
+[third-party notices](THIRD_PARTY_NOTICES.md) for retained source attribution.
 
 ## Structure
 
@@ -157,7 +167,6 @@ compilation and skipped tests do not establish GPU numerical correctness.
 The [Docker recipe](Dockerfile) uses the same desktop toolchain. Its local build
 status is recorded separately from native testing.
 
-The project originated from the
-[LearningInfiniTensor Rust exercises](https://github.com/LearningInfiniTensor/learning-lm-rs)
-and evolved into this implementation. There is currently no top-level license;
-licensing and upstream attribution remain a release decision.
+See [project origin and attribution](docs/project-origin.md) for the early Rust
+exercise origin, the independently maintained C++/CUDA implementation, and the
+current licensing status. Historical commits and author attribution are retained.
