@@ -27,36 +27,36 @@ target_link_libraries(my_edge_app PRIVATE EdgeInfer::runtime)
 Select the compiler and CUDA architecture for the actual device. This is source
 integration; an installed `find_package(EdgeInfer)` package is not provided.
 
-## Prepared weights and generation
+## Prepared weights, native loading, and generation
 
-The existing factory consumes `ModelConfig` and native Tensor maps. Weight names,
-layouts, quantization packing and configuration must follow the native model's
-contracts; a raw checkpoint map is not automatically compatible. The Python
-weight processors currently perform these conversions. Native checkpoint loading
-and tokenization still need an implementation or an application-provided adapter.
-
-With correctly prepared BF16 Qwen3 weights, configuration and input token IDs,
-the native call boundary is:
+`checkpoint/safetensors_loader.hpp` provides a zero-dependency C++17 `mmap`
+checkpoint loader (`edge_infer::checkpoint::load_text_model`) for single-file
+and sharded safetensors checkpoints, with path containment, extent validation,
+and tied-embedding VRAM deduplication. Applications can also supply validated
+native Tensor maps directly to `ModelFactory`. Tokenization remains outside the
+C++ runtime.
 
 ```cpp
+#include "checkpoint/safetensors_loader.hpp"
 #include "inference.hpp"
-#include "model_factory.hpp"
 
-// weights, config and input_ids are supplied by the application.
-auto model = ModelFactory::create_model_bf16(
-    ModelType::QWEN3_BF16, weights, config);
-InferenceEngine<__nv_bfloat16> engine(model, Device::CUDA, 1024);
+auto model = edge_infer::checkpoint::load_text_model(
+    "/path/to/Qwen3-1.7B-AWQ", "qwen3_awq", Device::CUDA);
+InferenceEngine<__nv_bfloat16> engine(model, Device::CUDA, 2048);
 engine.generate_with_callback(
-    input_ids, 128, 1.0f, 0.9f, 1,
+    input_ids, 256, 0.7f, 0.95f, 20,
     [](uint32_t token) { /* consume a token ID */ });
 ```
 
-`max_length` is the existing total sequence-length limit, including prompt
-tokens. Model EOS terminates generation; the ordinary engine does not emit the
-EOS token to its callback. Every high-level generation call starts from the
-complete supplied prompt and replaces the previous request. Applications retain
-and render conversation history themselves. Low-level `prefill()` and `decode()`
-remain available for explicit continuation. Applications decode token IDs separately.
+`max_length` is the total sequence-length limit, including prompt tokens. Model
+EOS terminates generation; the ordinary engine does not emit the EOS token to
+its callback. On CUDA sessions (`Qwen3Session` and `QwenModel`), `InferenceEngine`
+uses a single-sync host-token fast path (CUDA Graph enabled by default; set
+`EDGE_INFER_ENABLE_QWEN3_GRAPH=0` or call `set_graph_enabled(false)` to disable)
+and automatically reuses exact matching KV-cache prefixes across consecutive
+turns (`set_prefix_reuse_enabled(false)` disables reuse). Low-level `prefill()`
+and `decode()` remain available for explicit continuation. Applications decode
+token IDs separately.
 
 The third engine constructor argument bounds the KV cache. A positive capacity
 must fit the model context limit; zero uses the model limit. SpeculativeDecoder
@@ -248,4 +248,6 @@ dependencies for uploads from another stream; successful calls complete before r
 Embedding positions are explicit and must fit the model's position limit. The
 session determines physical KV slots independently. Token calls use their normal
 cache-position sequence; callers continuing custom positions use the embedding
-API. This is single-axis RoPE, not an implementation of TTS MRoPE.
+API. For speech synthesis, `speech/qwen_tts_engine.hpp` provides `QwenTtsModel`
+and `QwenTtsSession` with native `mmap` loading, Talker (28L) + Code Predictor
+(5L) CUDA Graphs, and `op::cuda::mrope_precomputed` for 3-axis interleaved MRoPE.

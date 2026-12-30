@@ -194,9 +194,18 @@ def make_handler(runtime: EdgeWorkbenchRuntime, ui_html: bytes):
             self.wfile.write(body)
 
         def _read_json(self) -> dict:
-            length = int(self.headers.get("Content-Length", "0"))
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len)
+            except ValueError as err:
+                raise ValueError("Invalid Content-Length header") from err
+            if length < 0 or length > 16 * 1024 * 1024:
+                raise ValueError("Request body size out of bounds")
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON request body must be an object")
+            return data
 
         def do_OPTIONS(self):
             self.send_response(HTTPStatus.NO_CONTENT)
@@ -258,6 +267,10 @@ def make_handler(runtime: EdgeWorkbenchRuntime, ui_html: bytes):
                     return
 
                 self._send_json({"error": "Not found"}, status=404)
+            except (ValueError, json.JSONDecodeError) as err:
+                self._send_json({"error": str(err)}, status=400)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             except Exception as err:
                 self._send_json({"error": str(err)}, status=500)
 

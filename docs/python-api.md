@@ -9,22 +9,46 @@ and keeps scratch and temperature/top-k/top-p sampling state independent.
 The reference numerical comparisons cover greedy generation.
 
 ```python
-from frontend.checkpoint import load_model
 from model_bridge import Model
 
-config, weights, model_type = load_model("/absolute/path/to/model", "qwen3_bf16")
-model = Model(config, weights, model_type, device="cuda")
-first = model.new_session(capacity=1024)
+# Fast zero-PyTorch native C++ mmap loader:
+model = Model.from_pretrained("/path/to/Qwen3-1.7B-AWQ", "qwen3_awq", device="cuda")
+first = model.new_session(capacity=2048)
 second = model.new_session(capacity=1024)
-del weights
 
 # prompt_ids contains the entire rendered prompt, including chat history.
-# max_length counts prompt tokens plus generated tokens.
+# Matching prompt prefixes automatically reuse KV cache across turns.
 tokens = []
 first.generate(prompt_ids, tokens.append,
-               max_length=len(prompt_ids) + 32, top_k=1)
+               max_length=len(prompt_ids) + 64, temperature=0.7, top_p=0.95, top_k=20)
+print("reused:", first.last_prefix_reuse_tokens, "prefilled:", first.last_prefill_tokens)
 first.reset()
 ```
+
+The Python `frontend.checkpoint.load_model` + `Model(config, weights, ...)` path
+remains supported for custom weight dictionaries and validation tests.
+
+Sessions expose `graph_enabled` / `set_graph_enabled(bool)`,
+`prefix_reuse_enabled` / `set_prefix_reuse_enabled(bool)`,
+`last_prefix_reuse_tokens`, and `last_prefill_tokens` in addition to `capacity`,
+`device`, and `speculative`.
+
+## Native Qwen3-TTS bindings
+
+```python
+from model_bridge import TtsModel
+
+tts_model = TtsModel.from_pretrained("/path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice")
+tts_session = tts_model.new_session(max_context_tokens=1024, graph=True)
+result = tts_session.synthesize_custom_voice(
+    input_ids, speaker="vivian", language="chinese", max_new_tokens=256
+)
+# result.codes is flat [result.num_frames * result.num_codebooks] uint32 audio codes.
+```
+
+`frontend.tts.Qwen3TtsPipeline` wraps `TtsModel` together with the standalone
+12Hz neural vocoder (`frontend.tts_vocoder.Qwen3TtsVocoder12Hz`) to produce
+24 kHz PCM/WAV audio and chunked streaming output.
 
 Supported model types are `llama`, `qwen`, `qwen_bf16`, `qwen_awq`,
 `qwen3_bf16` and `qwen3_awq`. BF16 and AWQ require an available CUDA device.

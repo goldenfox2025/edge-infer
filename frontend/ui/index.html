@@ -265,22 +265,29 @@ function switchTab(tab) {
   document.getElementById('viewVoice').classList.toggle('active', tab === 'voice');
 }
 
+function setPillText(id, label, value) {
+  const el = document.getElementById(id);
+  el.textContent = '';
+  el.appendChild(document.createTextNode(`${label}: `));
+  const strong = document.createElement('strong');
+  strong.textContent = value;
+  el.appendChild(strong);
+}
+
 async function refreshStatus() {
   try {
     const r = await fetch('/v1/status');
     const s = await r.json();
     if (s.gpu && s.gpu.name) {
-      document.getElementById('gpuPill').innerHTML = `GPU: <strong>${s.gpu.name.replace('NVIDIA GeForce ', '')}</strong>`;
+      setPillText('gpuPill', 'GPU', s.gpu.name.replace('NVIDIA GeForce ', ''));
       const pct = s.gpu.vram_total_mib > 0 ? Math.min(100, (s.gpu.vram_used_mib / s.gpu.vram_total_mib) * 100) : 0;
       document.getElementById('vramText').textContent = `${(s.gpu.vram_used_mib/1024).toFixed(2)} / ${(s.gpu.vram_total_mib/1024).toFixed(1)} GB`;
       document.getElementById('vramFill').style.width = `${pct.toFixed(1)}%`;
     }
     state.hasLLM = Boolean(s.llm);
     state.hasTTS = Boolean(s.tts);
-    document.getElementById('llmPill').innerHTML = s.llm
-      ? `LLM: <strong>${s.llm.name}</strong>` : `LLM: <strong>off</strong>`;
-    document.getElementById('ttsPill').innerHTML = s.tts
-      ? `TTS: <strong>${s.tts.name}</strong>` : `TTS: <strong>off</strong>`;
+    setPillText('llmPill', 'LLM', s.llm ? s.llm.name : 'off');
+    setPillText('ttsPill', 'TTS', s.tts ? s.tts.name : 'off');
     document.getElementById('tabChat').disabled = !state.hasLLM;
     document.getElementById('tabVoice').disabled = !state.hasTTS;
     document.getElementById('autoSpeakWrap').style.display = (state.hasLLM && state.hasTTS) ? 'inline-flex' : 'none';
@@ -394,7 +401,10 @@ async function speakTextInline(text, metaEl, btnEl) {
     const rtf = r.headers.get('X-Edge-TTS-RTF') || '?';
     const sec = r.headers.get('X-Edge-TTS-Audio-Sec') || '?';
     const oldAudio = metaEl.parentElement.querySelector('audio');
-    if (oldAudio) oldAudio.remove();
+    if (oldAudio) {
+      if (oldAudio.src && oldAudio.src.startsWith('blob:')) URL.revokeObjectURL(oldAudio.src);
+      oldAudio.remove();
+    }
     const audio = document.createElement('audio');
     audio.className = 'inline-audio';
     audio.controls = true;
@@ -437,6 +447,11 @@ async function sendChat() {
         enable_thinking: document.getElementById('chkThink').checked,
       })
     });
+    if (!res.ok) {
+      let msg = res.statusText;
+      try { msg = (await res.json()).error || msg; } catch (_) {}
+      throw new Error(msg);
+    }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -518,6 +533,7 @@ async function synthesizeStudio() {
     const blob = await r.blob();
     const url = URL.createObjectURL(blob);
     const audio = document.getElementById('studioAudio');
+    if (audio.src && audio.src.startsWith('blob:')) URL.revokeObjectURL(audio.src);
     audio.src = url;
     document.getElementById('studioDownload').href = url;
     document.getElementById('studioOut').style.display = 'flex';
@@ -532,8 +548,17 @@ async function synthesizeStudio() {
       ['Total', `${r.headers.get('X-Edge-TTS-Total-Ms')} ms`],
       ['RTF', r.headers.get('X-Edge-TTS-RTF')],
     ];
-    document.getElementById('studioStats').innerHTML = stats
-      .map(([k, v]) => `<div class="pill">${k}: <strong>${v}</strong></div>`).join('');
+    const statsBox = document.getElementById('studioStats');
+    statsBox.textContent = '';
+    for (const [k, v] of stats) {
+      const pill = document.createElement('div');
+      pill.className = 'pill';
+      pill.appendChild(document.createTextNode(`${k}: `));
+      const strong = document.createElement('strong');
+      strong.textContent = String(v ?? '--');
+      pill.appendChild(strong);
+      statsBox.appendChild(pill);
+    }
     statusEl.textContent = 'Synthesis complete.';
     refreshStatus();
   } catch (e) {

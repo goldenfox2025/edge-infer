@@ -197,13 +197,19 @@ BF16 head width 128 reuses the optimized attention implementation. Other support
 head widths and FP32 use a scalar correctness fallback. That fallback establishes
 functional coverage; no performance improvement is implied.
 
-Prepared models own one shared FP32 sine/cosine table. The common decoder calls
-`rope_precomputed` with that table in prefill, eager decode and CUDA Graph mode;
-the modes differ in how they supply the logical position offset. BF16 rotation
-rounds trigonometric values, each product and the final sum to BF16. The uncached
-`rope` primitive remains available for callers that provide a theta instead.
-This table implements ordinary RoPE. Qwen TTS MRoPE still requires multimodal
-position support in its model adapter.
+Prepared models own one shared FP32 sine/cosine table. The common decoder uses
+fused `qk_rope_store_kv` (combining optional Q/K RMSNorm, precomputed RoPE, and
+KV cache write), `add_rms_norm`, and `silu_multiply_split` while preserving the
+exact per-stage BF16 rounding contract of standalone primitives. Standalone
+`rope_precomputed`, `rope`, and `mrope_precomputed` (3-axis interleaved or
+contiguous multimodal RoPE, e.g. Qwen3-TTS `[24, 20, 20]`) are also exported,
+alongside `apply_logits_policy` and `compose_tts_frame_device` for speech
+decoding, validated in `operators_cuda_bf16_contract_test` and
+`operators_cuda_mrope_test`.
+
+Sampling uses a two-stage vectorized ArgMax for greedy decoding, a two-kernel
+exact Radix Top-K path for `top_k <= 64`, and CUB `DeviceRadixSort` for
+`64 < top_k <= 1024`.
 
 Maintained optimized kernel bodies live in `operators/src/cuda/kernels` under
 concrete entry points. Unused prefill variants and historical adapters are kept

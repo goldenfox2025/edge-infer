@@ -150,7 +150,7 @@ __nv_bfloat16 float_to_bf16_host(float f) {
     // Preserve NaN as canonical quiet NaN
     uint16_t qnan = static_cast<uint16_t>((bits >> 16) | 0x0040U);
     __nv_bfloat16 out;
-    std::memcpy(&out, &qnan, sizeof(out));
+    std::memcpy(static_cast<void*>(&out), &qnan, sizeof(out));
     return out;
   }
   // Round-to-nearest-even
@@ -158,7 +158,7 @@ __nv_bfloat16 float_to_bf16_host(float f) {
   bits += 0x7FFFU + lsb;
   uint16_t rounded = static_cast<uint16_t>(bits >> 16);
   __nv_bfloat16 out;
-  std::memcpy(&out, &rounded, sizeof(out));
+  std::memcpy(static_cast<void*>(&out), &rounded, sizeof(out));
   return out;
 }
 

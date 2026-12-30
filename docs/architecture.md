@@ -185,15 +185,17 @@ storage planner while defining its own execution sequence. H3 is not implemented
 in `edge-infer`; see the [source-backed CPU/GPU research note](heterogeneous-inference.md)
 for its stages, AdaLN cache and resource constraints.
 
-The existing Qwen TTS conditioning stage supplies native text projection and
-codebook embedding composition. The shared backbone exposes embeddings, hidden
-states and independent position/cache offsets needed for future speech adapters.
-Full TTS still requires MRoPE, talker and predictor heads, per-frame predictor
-cache resets, the codec and waveform validation against the pinned source.
+The Qwen3-TTS path now combines the native conditioning stage, interleaved
+MRoPE operator, native C++/CUDA Talker (28L) and Code Predictor (5L) engine
+(`QwenTtsModel` / `QwenTtsSession`, with host-mmap `text_embedding` and CUDA
+Graphs), and a standalone 12Hz neural vocoder bridge (`frontend/tts_vocoder.py`)
+for 24 kHz waveform output. Porting the 12Hz codec kernels to pure C++/CUDA and
+validating Jetson/ARM64 remain follow-up gates.
 
 The harness chooses summaries, truncation and retrieved history. After changing
-history, it prefills the resulting tokens. The runtime manages storage capacity,
-positions and any future KV storage compression.
+history, it passes the rendered conversation; `InferenceEngine` automatically
+reuses matching KV-cache prefixes across turns on CUDA sessions (or prefills
+from scratch when `prefix_reuse_enabled` is disabled).
 
-See [native integration](native-runtime.md), [speech integration](speech-integration.md)
-and the validation records for measured scope.
+See [native integration](native-runtime.md), [speech integration](speech-integration.md),
+[2026 benchmarks](benchmarks-2026.md) and the validation records for measured scope.

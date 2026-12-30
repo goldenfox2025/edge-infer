@@ -32,7 +32,7 @@ void print_usage(const char* argv0) {
             << " --model <dir> --type <qwen3_bf16|qwen3_awq|qwen_bf16|qwen_awq>\n"
             << "       [--capacity 2048] [--prompt-len 64] [--gen-tokens 128]\n"
             << "       [--repeats 3] [--top-k 1] [--temperature 0.0] [--no-graph]\n"
-            << "       [--prefix-test]\n";
+            << "       [--no-prefix-test]\n";
 }
 
 }  // namespace
@@ -72,6 +72,14 @@ int main(int argc, char** argv) {
   }
   if (model_dir.empty()) {
     print_usage(argv[0]);
+    return 2;
+  }
+  if (repeats <= 0 || prompt_len == 0 || gen_tokens == 0) {
+    std::cerr << "--repeats, --prompt-len, and --gen-tokens must be positive\n";
+    return 2;
+  }
+  if (model_type == "llama" || model_type == "qwen") {
+    std::cerr << "edge_bench benchmarks CUDA BF16/AWQ models (qwen3_bf16, qwen3_awq, qwen_bf16, qwen_awq)\n";
     return 2;
   }
 
@@ -121,9 +129,12 @@ int main(int argc, char** argv) {
                 engine.graph_enabled() ? "ON" : "OFF", top_k, temperature);
     std::printf("=================================================================\n");
 
+    const uint32_t vocab = static_cast<uint32_t>(base->get_vocab_size());
     std::vector<uint32_t> prompt(prompt_len);
     for (size_t i = 0; i < prompt_len; ++i) {
-      prompt[i] = (i == 0) ? 151644U : (i == 1 ? 872U : (i == 2 ? 198U : static_cast<uint32_t>(1000 + (i % 500))));
+      const uint32_t tok =
+          (i == 0) ? 151644U : (i == 1 ? 872U : (i == 2 ? 198U : static_cast<uint32_t>(1000 + (i % 500))));
+      prompt[i] = tok % vocab;
     }
 
     // Warmup
@@ -147,29 +158,37 @@ int main(int argc, char** argv) {
             tokens.push_back(tok);
           });
       const auto t_end = Clock::now();
-      if (tokens.size() >= 2) {
+      if (got_first) {
         const double first_ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
-        const double dec_s = std::chrono::duration<double>(t_end - t_first).count();
         ttft_ms.push_back(first_ms);
-        decode_tps.push_back(static_cast<double>(tokens.size() - 1) / dec_s);
+        if (tokens.size() >= 2) {
+          const double dec_s = std::chrono::duration<double>(t_end - t_first).count();
+          if (dec_s > 0.0) decode_tps.push_back(static_cast<double>(tokens.size() - 1) / dec_s);
+        }
       }
       if (r == 0) sample_tokens = tokens;
     }
 
-    std::sort(ttft_ms.begin(), ttft_ms.end());
-    std::sort(decode_tps.begin(), decode_tps.end());
-    const double med_ttft = ttft_ms[ttft_ms.size() / 2];
-    const double med_tps = decode_tps[decode_tps.size() / 2];
-    std::printf("Fresh Prefill (%zu tok) : TTFT = %6.2f ms (%.0f tok/s)\n",
-                prompt_len, med_ttft, prompt_len / (med_ttft / 1000.0));
-    std::printf("Steady Decode (%zu tok) : %6.1f tok/s (%5.2f ms/tok)\n",
-                sample_tokens.size(), med_tps, 1000.0 / med_tps);
+    if (ttft_ms.empty()) {
+      std::printf("No non-EOS tokens generated (stopped immediately).\n");
+    } else {
+      std::sort(ttft_ms.begin(), ttft_ms.end());
+      const double med_ttft = ttft_ms[ttft_ms.size() / 2];
+      std::printf("Fresh Prefill (%zu tok) : TTFT = %6.2f ms (%.0f tok/s)\n",
+                  prompt_len, med_ttft, prompt_len / (med_ttft / 1000.0));
+      if (!decode_tps.empty()) {
+        std::sort(decode_tps.begin(), decode_tps.end());
+        const double med_tps = decode_tps[decode_tps.size() / 2];
+        std::printf("Steady Decode (%zu tok) : %6.1f tok/s (%5.2f ms/tok)\n",
+                    sample_tokens.size(), med_tps, 1000.0 / med_tps);
+      }
+    }
 
     if (prefix_test && capacity >= 540) {
       std::vector<uint32_t> hist(512);
-      for (size_t i = 0; i < hist.size(); ++i) hist[i] = static_cast<uint32_t>(1000 + (i % 500));
+      for (size_t i = 0; i < hist.size(); ++i) hist[i] = static_cast<uint32_t>(1000 + (i % 500)) % vocab;
       std::vector<uint32_t> turn2 = hist;
-      for (uint32_t t : {10U, 20U, 30U, 40U, 50U, 60U, 70U, 80U}) turn2.push_back(t);
+      for (uint32_t t : {10U, 20U, 30U, 40U, 50U, 60U, 70U, 80U}) turn2.push_back(t % vocab);
 
       // Fresh reference
       engine.reset();

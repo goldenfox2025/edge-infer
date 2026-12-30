@@ -811,7 +811,7 @@ __global__ void topk_stage2_sample_kernel(const float* __restrict__ cand_vals,
 
   if (threadIdx.x == 0) {
     if (!isfinite(s_top_vals[0])) {
-      *token = static_cast<uint32_t>(s_top_idxs[0]);
+      *token = 0U;
       if (probability) *probability = 1.0f;
       return;
     }
