@@ -18,49 +18,51 @@ Licensed under [GNU GPL version 3](LICENSE). See
 ## Structure
 
 ```text
-core/                Tensor ownership, fixed borrowed views, workspace planning
-operators/           Independent CPU references and direct CUDA kernels
-runtime/             Prepared models, decoder, sessions, KV cache and generation
-bindings/python/     Optional model loading boundary and Model/Session bindings
-frontend/            Local safetensors loading and terminal chat
-tools/validation/    Reproducible checkpoint and reference checks
+core/                Tensor ownership, zero-copy mmap host views, fixed views, workspace planning
+operators/           Independent CPU references and direct CUDA kernels (BF16/AWQ/FlashDecoding/MRoPE)
+runtime/             Prepared models, fused decoder, sessions, KV cache, native safetensors loader, Qwen3-TTS
+apps/                Standalone C++ tools (`edge_bench` zero-Python/zero-PyTorch benchmark)
+bindings/python/     Optional Python bindings (`Model`, `Session`, `TtsModel`, `TtsSession`)
+frontend/            Terminal chat, standalone 12Hz TTS vocoder, and single-user Chat + Voice server/UI
+tools/validation/    Reproducible checkpoint, numerical parity, and reference checks
 ```
 
 The compute library depends on CUDA/cuBLAS and portable core headers. It has no
 model-runtime, Python, Tensor-ownership, operator-factory or global-pool dependency.
 Operators receive fixed-rank borrowed views, explicit execution resources and
-caller-owned scratch. Models compose those operators through one transformer
-decoder, shared by prefill, eager decode and CUDA Graph decode.
+caller-owned scratch. Models compose those operators through one fused transformer
+decoder (`qkv`, `qk_rope_store_kv`, `add_rms_norm`, `gate_up`, `silu_multiply_split`),
+shared by prefill, eager decode and CUDA Graph decode.
 
-A prepared model owns immutable weights. Each session owns its stream, handle,
-KV cache and planned workspace. Decode storage is fixed; prefill storage grows
-at a preparation boundary and is reused. Workspace lifetimes allow dead
-intermediates to share storage. Alignment, peak prefill capacity and library
-workspaces still consume memory.
+A prepared model owns immutable weights with tied-embedding VRAM deduplication
+and zero-extra-VRAM contiguous QKV / Gate+Up packing. Each session owns its
+stream, handle, KV cache, pinned control block, CUDA Graphs (enabled by default
+for single-user low-latency decode), automatic exact prefix KV-cache reuse, and
+planned workspace. Decode storage is fixed; prefill storage grows at a
+preparation boundary and is reused.
 
 See [architecture](docs/architecture.md), [native API](docs/native-runtime.md),
-[Python API](docs/python-api.md) and [operators](operators/README.md).
+[Python API](docs/python-api.md), [operators](operators/README.md),
+[speech integration](docs/speech-integration.md) and
+[2026 benchmarks](docs/benchmarks-2026.md).
 
 ## Implemented scope
 
 | Area | Current scope |
 | --- | --- |
-| Language models | Qwen3 and Qwen2/Llama-style dense decoder paths; BF16 and AWQ CUDA operators |
-| Sessions | Shared weights, independent caller-sized caches, reset/reuse and fixed decode storage |
-| Generation | Greedy and top-k/top-p sampling; native speculation uses exact greedy verification |
-| Speech | Qwen3-TTS text projection and audio-code embedding composition; embedding-to-hidden decoder boundary |
+| Language models | Qwen3 and Qwen2/Llama-style dense & 4-bit AWQ CUDA decoders; zero-copy C++ `mmap` safetensors loader |
+| Sessions | Shared weights with tied-head VRAM dedup, CUDA Graph decode (single sync/token), exact multi-turn Prefix KV Reuse |
+| Generation | Fast vectorized ArgMax, 2-stage exact Radix Top-K (`top_k <= 64`), CUB fallback (`top_k <= 1024`), greedy speculative decoding |
+| Speech (Qwen3-TTS 12Hz 0.6B) | Native CUDA Talker (28L) + Code Predictor (5L) + Interleaved MRoPE + Conditioning (host-mmap `text_embedding`, CUDA Graphs, 1 sync/frame) + standalone 24 kHz 12Hz neural vocoder |
+| Single-user UX | Native C++ `edge_bench`, upgraded CLI chat (`frontend/chat.py`), and zero-framework local Chat + Voice server/workbench (`frontend/server.py`, OpenAI-compatible `/v1/chat/completions` & `/v1/audio/speech`) |
 | CPU | FP32 model reference and portable operator references; no optimized heterogeneous executor yet |
-| Platforms | Local verification on RTX 4070 Laptop / WSL Ubuntu 24.04; Jetson validation pending |
+| Platforms | Local verification on RTX 4070 Laptop / WSL Ubuntu 24.04 (CUDA 12.4, GCC 12); Jetson validation pending |
 
-Full Qwen3-TTS talker, MRoPE, code predictor, codec and waveform generation are
-not implemented. A new checkpoint variant can reuse configuration and weight
-mapping. A new architecture may require additional operators and validation.
-The harness decides history summarization and truncation; the runtime enforces
-storage capacity and owns inference state.
-
-The [runtime-contract validation record](docs/validation-runtime-contracts-2026-10-06.md)
-describes current tests and their limits. Older measurements in `docs/` describe historical
-revisions and are not current performance guarantees.
+The native 12Hz audio vocoder port (replacing the standalone Torch decoder bridge
+with pure C++/CUDA Conv1d/ConvTranspose1d/SnakeBeta kernels) and Jetson/ARM64
+port remain follow-up gates. See [speech integration](docs/speech-integration.md)
+and [2026 benchmarks](docs/benchmarks-2026.md) for exact hardware, revision,
+parity, and performance records.
 
 ## Portable tests
 
@@ -122,35 +124,47 @@ applications serialize operations within a session. Failed completion makes
 that session unusable; see native integration for recovery and borrowed-storage
 lifetimes.
 
-## Python and local chat
+## Python, local chat, and Chat + Voice workbench
+
+Build with Python bindings:
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-build.txt -r requirements-runtime.txt
-python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
 PYTHON_BIN=python bash scripts/build.sh -- \
   -DCMAKE_CXX_COMPILER=g++-12 -DCMAKE_CUDA_HOST_COMPILER=g++-12 \
   -DCMAKE_CUDA_ARCHITECTURES=89
 ctest --test-dir build --output-on-failure
 ```
 
-The CPU Torch wheel is sufficient for host-side checkpoint loading; the native
-module performs CUDA execution. Provide an existing local directory containing
-configuration, tokenizer files and safetensors weights:
+Zero-Python / zero-PyTorch native benchmark CLI:
+
+```sh
+./build/edge_bench --model /path/to/Qwen3-1.7B-AWQ --type qwen3_awq --capacity 1024
+```
+
+Terminal chat (loads directly via native C++ `mmap` safetensors, with optional TTS `/speak`):
 
 ```sh
 PYTHON_BIN=python bash scripts/run.sh \
-  --model_path /absolute/path/to/Qwen3-0.6B \
-  --model_type qwen3_bf16 --device cuda \
-  --context_capacity 1024 --max_new_tokens 32 --top_k 1
+  --model_path /path/to/Qwen3-1.7B-AWQ \
+  --model_type qwen3_awq --device cuda \
+  --context_capacity 2048 --no_think \
+  --tts_model_path /path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice
 ```
 
-`model_bridge.Model` prepares weights without allocating a generation cache.
-`model.new_session(capacity)` creates independent state. Python
-`session.generate` receives a complete fresh prompt and a total sequence-length
-limit; see [API examples](docs/python-api.md). Loading never downloads models or
-executes checkpoint-provided code.
+Single-user local Chat + Voice server and offline web workbench (runs both
+`Qwen3-1.7B-AWQ` and `Qwen3-TTS-12Hz-0.6B-CustomVoice` simultaneously in ~3.1 GiB VRAM):
+
+```sh
+PYTHON_BIN=python bash scripts/serve.sh \
+  --model_path /path/to/Qwen3-1.7B-AWQ --model_type qwen3_awq \
+  --tts_model_path /path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice \
+  --host 127.0.0.1 --port 8080
+```
+
+`model_bridge.Model.from_pretrained(...)` loads local safetensors checkpoints
+directly in C++ without PyTorch. `model.new_session(capacity)` creates
+independent state with CUDA Graph decode and automatic exact prefix KV reuse
+enabled by default. Loading never downloads models or executes checkpoint code.
 
 ## Development and validation
 

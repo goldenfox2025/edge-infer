@@ -118,29 +118,46 @@ The official talker path constructs three identical position axes in some
 generation cases. Test plain-RoPE equivalence under explicit input restrictions
 before using it as an optimization; preserve the recorded MRoPE configuration.
 
-## Migration sequence
+## Migration sequence and current status
 
-1. Conditioning is implemented. Extend deterministic references to actual
-   prompt/preprocessing outputs and both supported variants before exposing
-   user-facing generation.
-2. Connect talker and code-prediction adapters to the implemented
-   embedding-to-hidden boundary, adding MRoPE and stage-specific prepared weights
-   and heads. Compare
-   deterministic logits/codes with references and verify cache reset, growth,
-   sequence boundaries and stopping rules.
-3. Keep the Torch codec temporarily as a bridge to audible outputs while the
-   native transformer stages are validated. Measure transfer costs explicitly.
-   This mixed implementation is a development step, not a fully native result.
-4. Implement and validate the native codec against identical audio-code inputs.
-   Establish waveform error tolerances and check audible quality.
-5. Add streaming tests for chunk boundaries, overlap/state, cancellation, slow
-   consumers and repeated requests. Validate long inputs and conditioning modes
-   supported by the selected checkpoint.
-6. Compare repeated measurements on the same NVIDIA device: first-audio latency,
-   real-time factor, peak/resident memory and steady streaming behavior. Record
-   warmup, clocks/power settings and full commands.
-7. Port the validated path to a chosen Jetson board and matching JetPack release.
-   Verify ARM64 builds, memory/precision constraints and sustained thermals.
-
-The current native stage has no Torch dependency. Complete speech generation,
-audio output, native loading and Jetson compatibility remain separate gates.
+1. **Done — Conditioning**: Native `QwenTtsConditioner` (`project_text` and
+   `compose_frame_embeddings`) validated against Torch reference fixtures.
+2. **Done — Native MRoPE, Talker & Code Predictor**:
+   - Added `op::cuda::mrope_precomputed` (3-axis interleaved `[24,20,20]` and
+     contiguous MRoPE), `op::cuda::apply_logits_policy` (range suppression,
+     `min_new_tokens` EOS guard, once-per-unique-token HF repetition penalty),
+     and `op::cuda::compose_tts_frame_device`, validated in
+     `operators_cuda_mrope_test` (including bit-exact identical-axis equivalence
+     to plain RoPE).
+   - Implemented `QwenTtsModel` & `QwenTtsSession`
+     (`runtime/include/speech/qwen_tts_engine.hpp`,
+     `runtime/src/speech/qwen_tts_engine.cpp`), loading `Qwen3-TTS-12Hz-0.6B-CustomVoice`
+     directly via zero-copy `mmap` safetensors. The 622 MiB `text_embedding`
+     table stays host-mmap resident (0 MiB VRAM), keeping total native GPU
+     weight storage at **1134.2 MiB**.
+   - Both the 28-layer Talker and 5-layer Code Predictor use fused QKV/GateUp
+     decoding and CUDA Graphs with **one CUDA stream sync per 80 ms audio frame**
+     and optional per-frame streaming callback cancellation.
+   - Validated in `qwen_tts_engine_test` and against the official PyTorch
+     reference on real `Qwen3-TTS-12Hz-0.6B-CustomVoice` weights (`15.65 ms/frame`
+     vs `140.21 ms/frame` PyTorch HF; see [benchmarks-2026.md](benchmarks-2026.md)).
+3. **Done — Audible 24 kHz 12Hz Vocoder Bridge**:
+   - Implemented standalone `frontend/tts_vocoder.py` (`Qwen3TtsVocoder12Hz`),
+     loading only `decoder.*` weights from `speech_tokenizer/model.safetensors`
+     with zero `qwen_tts`/`librosa`/`soundfile` dependencies.
+   - Verified **0.000e+00 max abs diff** against official
+     `Qwen3TTSTokenizerV2Decoder` on identical 16-codebook inputs.
+   - Explicit transfer cost (`0.3–0.7 ms`) and vocoder compute (`23.3 ms` for
+     16 frames / `105–134 ms` for 6.6–7.9 s utterances) are measured and
+     reported separately on every synthesis call (`RTF = 0.218–0.224`,
+     `213.8 ms` streaming first-audio latency for 8-frame chunks).
+   - This mixed native-transformer + Torch-vocoder stage is an explicit
+     development milestone, not yet a pure C++/CUDA codec.
+4. **Next — Native C++/CUDA 12Hz Codec**: Implement Conv1d, ConvTranspose1d,
+   SnakeBeta, and sliding-window transformer decoder natively in `operators/`
+   and `runtime/` against the same deterministic code inputs and tolerances.
+5. **Next — Extended Streaming & Voice Clone**: Add long-form continuous
+   streaming stress tests, Base checkpoint speaker-encoder / ICL voice cloning,
+   and cross-chunk overlap verification.
+6. **Next — Jetson / ARM64 Port**: Validate ARM64 builds, memory/precision
+   constraints, and sustained thermals on target JetPack hardware.
