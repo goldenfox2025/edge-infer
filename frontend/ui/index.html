@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>edge-infer · Local Single-User Cockpit</title>
+<style>
+  :root {
+    --bg: #0c0f14;
+    --panel: #141922;
+    --panel-2: #1b2230;
+    --border: #263042;
+    --text: #e6ecf5;
+    --muted: #8b99b0;
+    --accent: #38bdf8;
+    --accent-2: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14px; line-height: 1.55;
+  }
+  .app { display: flex; flex-direction: column; height: 100vh; max-width: 1180px; margin: 0 auto; }
+
+  /* Top telemetry header */
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%; background: var(--accent-2);
+    box-shadow: 0 0 10px rgba(52,211,153,0.65);
+  }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: 0.02em; }
+  .brand span { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+
+  .telemetry { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2);
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .vram-bar {
+    width: 64px; height: 6px; background: #0a0d12; border-radius: 3px; overflow: hidden;
+  }
+  .vram-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); width: 0%; transition: width .3s; }
+
+  /* Mode tabs & controls */
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 18px; border-bottom: 1px solid var(--border); background: #10141c;
+  }
+  .tabs { display: flex; gap: 6px; }
+  .tab {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    padding: 6px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+  .tab.active {
+    background: var(--panel-2); border-color: var(--border); color: var(--text);
+  }
+  .tab:disabled { opacity: 0.35; cursor: not-allowed; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
+  .controls label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .controls select, .controls input[type="number"] {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 3px 7px; font-size: 12px; font-family: var(--mono);
+  }
+  .btn-ghost {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    padding: 4px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+  }
+  .btn-ghost:hover { color: var(--text); border-color: var(--accent); }
+
+  /* Main views */
+  .view { flex: 1; display: none; flex-direction: column; min-height: 0; }
+  .view.active { display: flex; }
+
+  /* Chat pane */
+  .messages {
+    flex: 1; overflow-y: auto; padding: 20px 18px; display: flex; flex-direction: column; gap: 16px;
+  }
+  .empty-state {
+    margin: auto; text-align: center; max-width: 480px; color: var(--muted);
+  }
+  .empty-state h2 { color: var(--text); font-size: 18px; margin: 0 0 8px; }
+  .msg { display: flex; flex-direction: column; gap: 6px; max-width: 82%; }
+  .msg.user { align-self: flex-end; }
+  .msg.assistant { align-self: flex-start; }
+  .bubble {
+    padding: 12px 15px; border-radius: 12px; white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.user .bubble {
+    background: #1d3557; border: 1px solid #2b4d7c; color: #f0f6ff; border-bottom-right-radius: 4px;
+  }
+  .msg.assistant .bubble {
+    background: var(--panel); border: 1px solid var(--border); border-bottom-left-radius: 4px;
+  }
+  .think-box {
+    margin-bottom: 8px; padding: 8px 10px; border-radius: 8px;
+    background: #0f131a; border: 1px dashed var(--border); color: var(--muted); font-size: 12.5px;
+  }
+  .think-box summary { cursor: pointer; font-family: var(--mono); font-size: 11.5px; color: var(--accent); }
+  .msg-meta {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .speak-btn {
+    background: var(--panel-2); color: var(--accent-2); border: 1px solid var(--border);
+    padding: 2px 8px; border-radius: 6px; cursor: pointer; font-family: var(--mono); font-size: 11px;
+  }
+  .speak-btn:hover { border-color: var(--accent-2); }
+  .speak-btn:disabled { opacity: 0.45; cursor: wait; }
+  .inline-audio { margin-top: 4px; height: 32px; width: 320px; max-width: 100%; }
+
+  /* Composer */
+  .composer {
+    padding: 12px 18px 16px; border-top: 1px solid var(--border); background: var(--panel);
+    display: flex; gap: 10px; align-items: flex-end;
+  }
+  .composer textarea {
+    flex: 1; resize: none; min-height: 44px; max-height: 160px; padding: 10px 12px;
+    border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14px; outline: none;
+  }
+  .composer textarea:focus { border-color: var(--accent); }
+  .btn-primary {
+    background: linear-gradient(135deg, #0ea5e9, #10b981); color: #06131a; border: none;
+    padding: 10px 18px; border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 13.5px;
+    white-space: nowrap;
+  }
+  .btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  /* Voice Studio pane */
+  .studio {
+    padding: 24px 18px; max-width: 780px; width: 100%; margin: 0 auto;
+    display: flex; flex-direction: column; gap: 16px; overflow-y: auto;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+  }
+  .studio-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 14px;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+  .field select, .field input {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px;
+  }
+  .studio textarea {
+    width: 100%; min-height: 110px; padding: 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14px; resize: vertical; outline: none;
+  }
+  .studio textarea:focus { border-color: var(--accent-2); }
+  .studio-actions { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; gap: 10px; flex-wrap: wrap; }
+  .studio-out { display: flex; flex-direction: column; gap: 10px; }
+  .studio-out audio { width: 100%; }
+  .stat-row { display: flex; flex-wrap: wrap; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <h1>edge-infer</h1>
+      <span>single-user local workbench</span>
+    </div>
+    <div class="telemetry">
+      <div class="pill" id="gpuPill">GPU: <strong>--</strong></div>
+      <div class="pill">
+        VRAM <strong id="vramText">--</strong>
+        <div class="vram-bar"><div class="vram-fill" id="vramFill"></div></div>
+      </div>
+      <div class="pill" id="llmPill">LLM: <strong>none</strong></div>
+      <div class="pill" id="ttsPill">TTS: <strong>none</strong></div>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div class="tabs">
+      <button class="tab active" id="tabChat" onclick="switchTab('chat')">Chat</button>
+      <button class="tab" id="tabVoice" onclick="switchTab('voice')">Voice Studio (Qwen3-TTS)</button>
+    </div>
+    <div class="controls">
+      <label title="CUDA Graph decode acceleration"><input type="checkbox" id="chkGraph" checked onchange="pushSettings()"> CUDA Graph</label>
+      <label title="Exact multi-turn prefix KV-cache reuse"><input type="checkbox" id="chkPrefix" checked onchange="pushSettings()"> Prefix KV Reuse</label>
+      <label title="Show Qwen3 reasoning trace"><input type="checkbox" id="chkThink"> Thinking</label>
+      <label id="autoSpeakWrap" style="display:none;"><input type="checkbox" id="chkAutoSpeak"> Auto-Speak</label>
+      <label>Temp <input type="number" id="inTemp" value="0.7" step="0.1" min="0" max="2" style="width:58px"></label>
+      <button class="btn-ghost" onclick="resetChat()">Reset KV</button>
+    </div>
+  </div>
+
+  <!-- Chat View -->
+  <div class="view active" id="viewChat">
+    <div class="messages" id="messages">
+      <div class="empty-state" id="emptyState">
+        <h2>Ready on your local GPU</h2>
+        <p>Zero cloud round-trips. Native CUDA Graph decode, automatic multi-turn prefix KV reuse, and local Qwen3-TTS 24 kHz voice playback.</p>
+      </div>
+    </div>
+    <div class="composer">
+      <textarea id="chatInput" rows="1" placeholder="Message local model... (Enter to send, Shift+Enter for newline)"></textarea>
+      <button class="btn-primary" id="btnSend" onclick="sendChat()">Send</button>
+    </div>
+  </div>
+
+  <!-- Voice Studio View -->
+  <div class="view" id="viewVoice">
+    <div class="studio">
+      <div class="card">
+        <div class="studio-grid">
+          <div class="field">
+            <label>SPEAKER</label>
+            <select id="ttsSpeaker"></select>
+          </div>
+          <div class="field">
+            <label>LANGUAGE</label>
+            <select id="ttsLanguage"></select>
+          </div>
+          <div class="field">
+            <label>TEMPERATURE</label>
+            <input type="number" id="ttsTemp" value="0.9" step="0.05" min="0" max="1.5" />
+          </div>
+          <div class="field">
+            <label>SEED</label>
+            <input type="number" id="ttsSeed" value="42" step="1" />
+          </div>
+        </div>
+        <textarea id="ttsText" placeholder="Enter English, Chinese, or Japanese text to synthesize locally at 24 kHz...">Hello! edge-infer is running natively on your local GPU with fast speech synthesis.</textarea>
+        <div class="studio-actions">
+          <span style="color:var(--muted);font-size:12px;" id="ttsStatusText">Native CUDA Talker (28L) + Code Predictor (5L) + 12Hz Vocoder</span>
+          <button class="btn-primary" id="btnSynth" onclick="synthesizeStudio()">Synthesize 24 kHz WAV</button>
+        </div>
+      </div>
+      <div class="card studio-out" id="studioOut" style="display:none;">
+        <audio id="studioAudio" controls></audio>
+        <div class="stat-row" id="studioStats"></div>
+        <div><a id="studioDownload" class="btn-ghost" download="edge_infer_speech.wav" style="text-decoration:none;">Download WAV</a></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const state = {
+  messages: [{ role: "system", content: "You are a helpful, concise local AI assistant." }],
+  hasLLM: false,
+  hasTTS: false,
+  busy: false,
+};
+
+function switchTab(tab) {
+  document.getElementById('tabChat').classList.toggle('active', tab === 'chat');
+  document.getElementById('tabVoice').classList.toggle('active', tab === 'voice');
+  document.getElementById('viewChat').classList.toggle('active', tab === 'chat');
+  document.getElementById('viewVoice').classList.toggle('active', tab === 'voice');
+}
+
+async function refreshStatus() {
+  try {
+    const r = await fetch('/v1/status');
+    const s = await r.json();
+    if (s.gpu && s.gpu.name) {
+      document.getElementById('gpuPill').innerHTML = `GPU: <strong>${s.gpu.name.replace('NVIDIA GeForce ', '')}</strong>`;
+      const pct = s.gpu.vram_total_mib > 0 ? Math.min(100, (s.gpu.vram_used_mib / s.gpu.vram_total_mib) * 100) : 0;
+      document.getElementById('vramText').textContent = `${(s.gpu.vram_used_mib/1024).toFixed(2)} / ${(s.gpu.vram_total_mib/1024).toFixed(1)} GB`;
+      document.getElementById('vramFill').style.width = `${pct.toFixed(1)}%`;
+    }
+    state.hasLLM = Boolean(s.llm);
+    state.hasTTS = Boolean(s.tts);
+    document.getElementById('llmPill').innerHTML = s.llm
+      ? `LLM: <strong>${s.llm.name}</strong>` : `LLM: <strong>off</strong>`;
+    document.getElementById('ttsPill').innerHTML = s.tts
+      ? `TTS: <strong>${s.tts.name}</strong>` : `TTS: <strong>off</strong>`;
+    document.getElementById('tabChat').disabled = !state.hasLLM;
+    document.getElementById('tabVoice').disabled = !state.hasTTS;
+    document.getElementById('autoSpeakWrap').style.display = (state.hasLLM && state.hasTTS) ? 'inline-flex' : 'none';
+    if (!state.hasLLM && state.hasTTS) switchTab('voice');
+    if (s.llm) {
+      document.getElementById('chkGraph').checked = s.llm.graph_enabled;
+      document.getElementById('chkPrefix').checked = s.llm.prefix_reuse_enabled;
+    }
+    if (s.tts) {
+      const spkSel = document.getElementById('ttsSpeaker');
+      if (spkSel.options.length === 0) {
+        for (const spk of s.tts.speakers) {
+          const opt = document.createElement('option');
+          opt.value = spk; opt.textContent = spk;
+          if (spk === 'vivian') opt.selected = true;
+          spkSel.appendChild(opt);
+        }
+      }
+      const langSel = document.getElementById('ttsLanguage');
+      if (langSel.options.length === 0) {
+        for (const lang of s.tts.languages) {
+          const opt = document.createElement('option');
+          opt.value = lang; opt.textContent = lang;
+          if (lang === 'auto') opt.selected = true;
+          langSel.appendChild(opt);
+        }
+      }
+    }
+  } catch (e) { console.error(e); }
+}
+
+async function pushSettings() {
+  await fetch('/v1/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      graph_enabled: document.getElementById('chkGraph').checked,
+      prefix_reuse_enabled: document.getElementById('chkPrefix').checked,
+    })
+  });
+  refreshStatus();
+}
+
+async function resetChat() {
+  await fetch('/v1/chat/reset', { method: 'POST' });
+  state.messages = [state.messages[0]];
+  const box = document.getElementById('messages');
+  box.innerHTML = `<div class="empty-state" id="emptyState"><h2>Session cleared</h2><p>KV cache reset cleanly with zero reallocation.</p></div>`;
+  refreshStatus();
+}
+
+function renderAssistantContent(bubble, rawText) {
+  const m = rawText.match(/^<think>([\s\S]*?)(<\/think>|$)([\s\S]*)$/);
+  if (!m) {
+    bubble.textContent = rawText;
+    return;
+  }
+  const thought = m[1].trim();
+  const closed = m[2] === '</think>';
+  const answer = m[3].replace(/^\s+/, '');
+  bubble.innerHTML = '';
+  if (thought) {
+    const det = document.createElement('details');
+    det.className = 'think-box';
+    if (!closed) det.open = true;
+    const sum = document.createElement('summary');
+    sum.textContent = closed ? 'Reasoning trace' : 'Thinking...';
+    const pre = document.createElement('div');
+    pre.textContent = thought;
+    det.appendChild(sum);
+    det.appendChild(pre);
+    bubble.appendChild(det);
+  }
+  const ans = document.createElement('div');
+  ans.textContent = answer;
+  bubble.appendChild(ans);
+}
+
+function appendMessage(role, text) {
+  const empty = document.getElementById('emptyState');
+  if (empty) empty.remove();
+  const wrap = document.createElement('div');
+  wrap.className = `msg ${role}`;
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = text;
+  const meta = document.createElement('div');
+  meta.className = 'msg-meta';
+  wrap.appendChild(bubble);
+  wrap.appendChild(meta);
+  const box = document.getElementById('messages');
+  box.appendChild(wrap);
+  box.scrollTop = box.scrollHeight;
+  return { wrap, bubble, meta };
+}
+
+async function speakTextInline(text, metaEl, btnEl) {
+  if (!state.hasTTS || !text.trim()) return;
+  if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Synthesizing...'; }
+  try {
+    const voice = document.getElementById('ttsSpeaker').value || 'vivian';
+    const language = document.getElementById('ttsLanguage').value || 'auto';
+    const r = await fetch('/v1/audio/speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input: text, voice, language })
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const rtf = r.headers.get('X-Edge-TTS-RTF') || '?';
+    const sec = r.headers.get('X-Edge-TTS-Audio-Sec') || '?';
+    const oldAudio = metaEl.parentElement.querySelector('audio');
+    if (oldAudio) oldAudio.remove();
+    const audio = document.createElement('audio');
+    audio.className = 'inline-audio';
+    audio.controls = true;
+    audio.autoplay = true;
+    audio.src = url;
+    metaEl.parentElement.appendChild(audio);
+    if (btnEl) { btnEl.textContent = `Replay (${sec}s · RTF ${rtf})`; btnEl.disabled = false; }
+    refreshStatus();
+  } catch (e) {
+    if (btnEl) { btnEl.textContent = 'TTS Error'; btnEl.disabled = false; }
+    console.error(e);
+  }
+}
+
+async function sendChat() {
+  const input = document.getElementById('chatInput');
+  const text = input.value.trim();
+  if (!text || state.busy || !state.hasLLM) return;
+  input.value = '';
+  state.busy = true;
+  document.getElementById('btnSend').disabled = true;
+
+  appendMessage('user', text);
+  state.messages.push({ role: 'user', content: text });
+  const assistantEl = appendMessage('assistant', '');
+  let fullText = '';
+  let stats = null;
+
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: state.messages,
+        stream: true,
+        max_tokens: 512,
+        temperature: parseFloat(document.getElementById('inTemp').value || '0.7'),
+        top_p: 0.95,
+        top_k: 20,
+        enable_thinking: document.getElementById('chkThink').checked,
+      })
+    });
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    const box = document.getElementById('messages');
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const payload = line.slice(6).trim();
+        if (payload === '[DONE]') continue;
+        const obj = JSON.parse(payload);
+        if (obj.error) throw new Error(obj.error);
+        const delta = obj.choices?.[0]?.delta?.content;
+        if (delta) {
+          fullText += delta;
+          renderAssistantContent(assistantEl.bubble, fullText);
+          box.scrollTop = box.scrollHeight;
+        }
+        if (obj.edge_stats) stats = obj.edge_stats;
+      }
+    }
+
+    const cleanReply = fullText.replace(/<think>[\s\S]*?<\/think>/g, '').trim() || fullText;
+    state.messages.push({ role: 'assistant', content: cleanReply });
+
+    if (stats) {
+      const kvBadge = stats.prefix_reused_tokens > 0
+        ? ` · KV reuse ${stats.prefix_reused_tokens}/${stats.prompt_tokens}`
+        : ` · prefill ${stats.prefilled_tokens}`;
+      const span = document.createElement('span');
+      span.textContent = `TTFT ${stats.ttft_ms} ms · ${stats.decode_tps} tok/s · ${stats.completion_tokens} tok${kvBadge}`;
+      assistantEl.meta.appendChild(span);
+    }
+    if (state.hasTTS && cleanReply) {
+      const btn = document.createElement('button');
+      btn.className = 'speak-btn';
+      btn.textContent = 'Speak';
+      btn.onclick = () => speakTextInline(cleanReply, assistantEl.meta, btn);
+      assistantEl.meta.appendChild(btn);
+      if (document.getElementById('chkAutoSpeak').checked) {
+        speakTextInline(cleanReply, assistantEl.meta, btn);
+      }
+    }
+  } catch (err) {
+    assistantEl.bubble.textContent = `Error: ${err.message}`;
+    state.messages.pop();
+  } finally {
+    state.busy = false;
+    document.getElementById('btnSend').disabled = false;
+    refreshStatus();
+  }
+}
+
+async function synthesizeStudio() {
+  const text = document.getElementById('ttsText').value.trim();
+  if (!text || !state.hasTTS) return;
+  const btn = document.getElementById('btnSynth');
+  const statusEl = document.getElementById('ttsStatusText');
+  btn.disabled = true;
+  statusEl.textContent = 'Running native CUDA Talker + Code Predictor + 12Hz Vocoder...';
+  try {
+    const r = await fetch('/v1/audio/speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        input: text,
+        voice: document.getElementById('ttsSpeaker').value || 'vivian',
+        language: document.getElementById('ttsLanguage').value || 'auto',
+        temperature: parseFloat(document.getElementById('ttsTemp').value || '0.9'),
+        seed: parseInt(document.getElementById('ttsSeed').value || '42', 10),
+      })
+    });
+    if (!r.ok) throw new Error(await r.text());
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const audio = document.getElementById('studioAudio');
+    audio.src = url;
+    document.getElementById('studioDownload').href = url;
+    document.getElementById('studioOut').style.display = 'flex';
+    audio.play().catch(() => {});
+
+    const stats = [
+      ['Audio', `${r.headers.get('X-Edge-TTS-Audio-Sec')} s @ 24 kHz`],
+      ['Frames', r.headers.get('X-Edge-TTS-Frames')],
+      ['Prefill', `${r.headers.get('X-Edge-TTS-Prefill-Ms')} ms`],
+      ['Talker+CP', `${r.headers.get('X-Edge-TTS-Decode-Ms')} ms`],
+      ['Vocoder', `${r.headers.get('X-Edge-TTS-Vocoder-Ms')} ms`],
+      ['Total', `${r.headers.get('X-Edge-TTS-Total-Ms')} ms`],
+      ['RTF', r.headers.get('X-Edge-TTS-RTF')],
+    ];
+    document.getElementById('studioStats').innerHTML = stats
+      .map(([k, v]) => `<div class="pill">${k}: <strong>${v}</strong></div>`).join('');
+    statusEl.textContent = 'Synthesis complete.';
+    refreshStatus();
+  } catch (e) {
+    statusEl.textContent = `Error: ${e.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById('chatInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendChat();
+  }
+});
+
+refreshStatus();
+setInterval(refreshStatus, 5000);
+</script>
+</body>
+</html>
