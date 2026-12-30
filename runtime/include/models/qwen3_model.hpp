@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "base_model.hpp"
@@ -46,6 +48,9 @@ struct PreparedLinear {
 
 // A prepared CUDA model. Execution state belongs to Qwen3Session, never here.
 // Weight views refer to private owned storage, copied once during construction.
+// Tied embedding/output weights share one VRAM backing allocation, and compatible
+// QKV / Gate+Up projection triples/pairs are laid out contiguously in VRAM for
+// fused execution with zero duplicate weight memory.
 template <typename T>
 class Qwen3Model {
  public:
@@ -58,6 +63,8 @@ class Qwen3Model {
 
   struct Layer {
     PreparedLinear<T> q, k, v, o, gate, up, down;
+    std::optional<PreparedLinear<T>> qkv;
+    std::optional<PreparedLinear<T>> gate_up;
     TensorView<const T, 1> attention_norm, ffn_norm, q_norm, k_norm;
   };
 
@@ -84,6 +91,8 @@ class Qwen3Model {
   const Qwen3Config& config() const { return config_; }
   Device device() const { return Device::CUDA; }
   int cuda_device_id() const { return cuda_device_id_; }
+  size_t weight_storage_bytes() const noexcept { return weight_storage_.capacity_bytes(); }
+  bool tied_output_weight() const noexcept { return tied_output_weight_; }
   const Parameters& get_params() const { return params_; }
   const IntegerParameters& get_qweight_params() const { return qweight_params_; }
   const Parameters& get_scales_params() const { return scales_params_; }
@@ -136,6 +145,23 @@ class Qwen3Model {
   }
 
  private:
+  struct SourceBlobKey {
+    const void* ptr;
+    Device dev;
+    size_t bytes;
+    bool operator==(const SourceBlobKey& o) const noexcept {
+      return ptr == o.ptr && dev == o.dev && bytes == o.bytes;
+    }
+  };
+  struct SourceBlobHash {
+    size_t operator()(const SourceBlobKey& k) const noexcept {
+      size_t h = std::hash<const void*>{}(k.ptr);
+      h ^= std::hash<size_t>{}(k.bytes) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      h ^= static_cast<size_t>(k.dev) << 1;
+      return h;
+    }
+  };
+
   static size_t positive_size(const ModelConfig& config, const char* key) {
     const double value = config.at(key);
     if (!std::isfinite(value) || value < 1 || std::floor(value) != value ||
@@ -214,15 +240,18 @@ class Qwen3Model {
   }
 
   template <typename U>
+  static bool is_transposed_2d(const Tensor<U>& tensor) {
+    const auto& shape = tensor.sizes();
+    const auto& strides = tensor.strides();
+    return shape.size() == 2 && strides.size() == 2 && strides[0] == 1 && strides[1] == shape[0];
+  }
+
+  template <typename U>
   static size_t parameter_bytes(const Tensor<U>& tensor) {
     if (!tensor.numel() || tensor.numel() > std::numeric_limits<size_t>::max() / sizeof(U)) {
       throw std::invalid_argument("Empty or oversized Qwen3 weight");
     }
-    const auto& shape = tensor.sizes();
-    const auto& strides = tensor.strides();
-    const bool transposed =
-        shape.size() == 2 && strides.size() == 2 && strides[0] == 1 && strides[1] == shape[0];
-    if (!tensor.is_contiguous() && !transposed) {
+    if (!tensor.is_contiguous() && !is_transposed_2d(tensor)) {
       throw std::invalid_argument(
           "Qwen3 preparation supports contiguous or two-dimensional transposed weights");
     }
@@ -237,43 +266,124 @@ class Qwen3Model {
   }
 
   template <typename U>
-  static void add_storage_bytes(const std::unordered_map<std::string, Tensor<U>>& params,
-                                size_t& total) {
-    for (const auto& entry : params) {
-      const size_t bytes = aligned_bytes(parameter_bytes(entry.second));
-      if (bytes > std::numeric_limits<size_t>::max() - total) {
-        throw std::overflow_error("Qwen3 model storage size overflow");
-      }
-      total += bytes;
+  static Tensor<U> bind_copied_tensor(U* pointer, const Tensor<U>& input) {
+    const auto& shape = input.sizes();
+    if (is_transposed_2d(input)) {
+      return Tensor<U>::from_external_buffer(pointer, {shape[1], shape[0]}, Device::CUDA)
+          .transpose(0, 1);
     }
+    return Tensor<U>::from_external_buffer(pointer, shape, Device::CUDA);
   }
 
   template <typename U>
-  void copy_parameters(const std::unordered_map<std::string, Tensor<U>>& source,
-                       std::unordered_map<std::string, Tensor<U>>& destination, size_t& offset) {
-    destination.reserve(source.size());
-    for (const auto& entry : source) {
-      const auto& input = entry.second;
-      const size_t bytes = parameter_bytes(input);
-      auto* output = weight_storage_.template ptr_at<U>(offset);
-      const auto kind =
-          input.device() == Device::CUDA ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
-      const auto status = cudaMemcpy(output, input.data_ptr(), bytes, kind);
-      if (status != cudaSuccess) {
-        throw std::runtime_error("Failed to prepare Qwen3 weight " + entry.first + ": " +
-                                 cudaGetErrorString(status));
+  void copy_single_tensor(const std::string& name, const Tensor<U>& input,
+                          std::unordered_map<std::string, Tensor<U>>& destination,
+                          size_t& offset,
+                          std::unordered_map<SourceBlobKey, size_t, SourceBlobHash>* dedup,
+                          bool align_after = true) {
+    const size_t bytes = parameter_bytes(input);
+    if (dedup) {
+      const SourceBlobKey key{input.data_ptr(), input.device(), bytes};
+      auto found = dedup->find(key);
+      if (found != dedup->end()) {
+        auto* existing = weight_storage_.template ptr_at<U>(found->second);
+        destination.emplace(name, bind_copied_tensor(existing, input));
+        if (name == "lm_head") tied_output_weight_ = true;
+        return;
       }
-      const auto& shape = input.sizes();
-      const auto& strides = input.strides();
-      if (shape.size() == 2 && strides.size() == 2 && strides[0] == 1 && strides[1] == shape[0]) {
-        destination.emplace(
-            entry.first, Tensor<U>::from_external_buffer(output, {shape[1], shape[0]}, Device::CUDA)
-                             .transpose(0, 1));
-      } else {
-        destination.emplace(entry.first,
-                            Tensor<U>::from_external_buffer(output, shape, Device::CUDA));
+      dedup->emplace(key, offset);
+    }
+    auto* output = weight_storage_.template ptr_at<U>(offset);
+    const auto kind =
+        input.device() == Device::CUDA ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+    const auto status = cudaMemcpy(output, input.data_ptr(), bytes, kind);
+    if (status != cudaSuccess) {
+      throw std::runtime_error("Failed to prepare Qwen3 weight " + name + ": " +
+                               cudaGetErrorString(status));
+    }
+    destination.emplace(name, bind_copied_tensor(output, input));
+    offset += align_after ? aligned_bytes(bytes) : bytes;
+  }
+
+  // Copy a group of weights contiguously back-to-back (zero padding between members)
+  // so they can execute either individually or as one fused matrix projection.
+  template <typename U>
+  void copy_packed_group(const std::vector<std::string>& keys,
+                         const std::unordered_map<std::string, Tensor<U>>& source,
+                         std::unordered_map<std::string, Tensor<U>>& destination,
+                         std::unordered_set<std::string>& consumed, size_t& offset) {
+    for (size_t idx = 0; idx < keys.size(); ++idx) {
+      const auto& key = keys[idx];
+      copy_single_tensor(key, source.at(key), destination, offset, nullptr, false);
+      consumed.insert(key);
+    }
+    offset = aligned_bytes(offset);
+  }
+
+  template <typename U>
+  bool can_pack_dense_group(const std::vector<std::string>& keys,
+                            const std::unordered_map<std::string, Tensor<U>>& source) const {
+    for (const auto& key : keys) {
+      auto it = source.find(key);
+      if (it == source.end()) return false;
+      const auto& t = it->second;
+      if (!is_transposed_2d(t)) return false;
+      const size_t bytes = parameter_bytes(t);
+      if ((bytes & 15U) != 0) return false;
+    }
+    return true;
+  }
+
+  bool can_pack_awq_group(const std::vector<std::string>& keys,
+                          const IntegerParameters& qweights, const Parameters& scales,
+                          const IntegerParameters& qzeros) const {
+    if (!config_.quant_type) return false;
+    size_t common_scale_cols = 0;
+    for (const auto& key : keys) {
+      auto q = qweights.find(key);
+      auto s = scales.find(key);
+      auto z = qzeros.find(key);
+      if (q == qweights.end() || s == scales.end() || z == qzeros.end()) return false;
+      if (!q->second.is_contiguous() || !s->second.is_contiguous() || !z->second.is_contiguous())
+        return false;
+      if (s->second.sizes().size() != 2) return false;
+      if (common_scale_cols == 0) common_scale_cols = s->second.sizes()[1];
+      else if (s->second.sizes()[1] != common_scale_cols) return false;
+      if ((parameter_bytes(q->second) & 15U) != 0 ||
+          (parameter_bytes(s->second) & 15U) != 0 ||
+          (parameter_bytes(z->second) & 15U) != 0)
+        return false;
+    }
+    return true;
+  }
+
+  bool can_pack_bias_group(const std::vector<std::string>& keys, const Parameters& source) const {
+    size_t present = 0;
+    for (const auto& key : keys) {
+      auto it = source.find(key);
+      if (it != source.end()) {
+        if (!it->second.is_contiguous() || it->second.sizes().size() != 1) return false;
+        ++present;
       }
-      offset += aligned_bytes(bytes);
+    }
+    return present == keys.size();
+  }
+
+  template <typename U>
+  static void add_storage_bytes(const std::unordered_map<std::string, Tensor<U>>& params,
+                                size_t& total,
+                                std::unordered_set<SourceBlobKey, SourceBlobHash>* seen = nullptr) {
+    for (const auto& entry : params) {
+      const size_t bytes = parameter_bytes(entry.second);
+      if (seen) {
+        const SourceBlobKey key{entry.second.data_ptr(), entry.second.device(), bytes};
+        if (!seen->insert(key).second) continue;
+      }
+      const size_t padded = aligned_bytes(bytes);
+      if (padded > std::numeric_limits<size_t>::max() - total) {
+        throw std::overflow_error("Qwen3 model storage size overflow");
+      }
+      total += padded;
     }
   }
 
@@ -283,20 +393,125 @@ class Qwen3Model {
     if (config_.head_dim > 1024) {
       throw std::invalid_argument("CUDA decoder attention supports head_dim at most 1024");
     }
+    // Check which layers can share contiguous packed QKV / Gate+Up weight memory.
+    std::vector<bool> pack_qkv_dense(config_.n_layers, false);
+    std::vector<bool> pack_qkv_awq(config_.n_layers, false);
+    std::vector<bool> pack_qkv_bias(config_.n_layers, false);
+    std::vector<bool> pack_gu_dense(config_.n_layers, false);
+    std::vector<bool> pack_gu_awq(config_.n_layers, false);
+    std::vector<bool> pack_gu_bias(config_.n_layers, false);
+    for (size_t i = 0; i < config_.n_layers; ++i) {
+      const auto s = std::to_string(i);
+      const auto p = "layers." + s + ".";
+      const std::vector<std::string> qkv_keys{"wq" + s, "wk" + s, "wv" + s};
+      const std::vector<std::string> qkv_bias_keys{
+          p + "self_attn.q_proj.bias", p + "self_attn.k_proj.bias", p + "self_attn.v_proj.bias"};
+      const size_t qkv_biases = params.count(qkv_bias_keys[0]) + params.count(qkv_bias_keys[1]) +
+                                params.count(qkv_bias_keys[2]);
+      const bool qkv_bias_ok = (qkv_biases == 0) || can_pack_bias_group(qkv_bias_keys, params);
+      if (qkv_bias_ok) {
+        if (can_pack_awq_group(qkv_keys, qweights, scales, qzeros)) {
+          pack_qkv_awq[i] = true;
+          pack_qkv_bias[i] = (qkv_biases == 3);
+        } else if (can_pack_dense_group(qkv_keys, params)) {
+          pack_qkv_dense[i] = true;
+          pack_qkv_bias[i] = (qkv_biases == 3);
+        }
+      }
+
+      const std::vector<std::string> gu_keys{"w_gate" + s, "w_up" + s};
+      const std::vector<std::string> gu_bias_keys{p + "mlp.gate_proj.bias", p + "mlp.up_proj.bias"};
+      const size_t gu_biases = params.count(gu_bias_keys[0]) + params.count(gu_bias_keys[1]);
+      const bool gu_bias_ok = (gu_biases == 0) || can_pack_bias_group(gu_bias_keys, params);
+      if (gu_bias_ok) {
+        if (can_pack_awq_group(gu_keys, qweights, scales, qzeros)) {
+          pack_gu_awq[i] = true;
+          pack_gu_bias[i] = (gu_biases == 2);
+        } else if (can_pack_dense_group(gu_keys, params)) {
+          pack_gu_dense[i] = true;
+          pack_gu_bias[i] = (gu_biases == 2);
+        }
+      }
+    }
+
+    // Reserve exact storage with deduplication for shared dense blobs (e.g. tied lm_head).
+    // Packed groups never exceed the sum of individually padded sizes.
     size_t bytes = 0;
-    add_storage_bytes(params, bytes);
+    std::unordered_set<SourceBlobKey, SourceBlobHash> seen_dense;
+    add_storage_bytes(params, bytes, &seen_dense);
     add_storage_bytes(qweights, bytes);
     add_storage_bytes(scales, bytes);
     add_storage_bytes(qzeros, bytes);
     if (!bytes) throw std::invalid_argument("Qwen3 model has no weights");
     weight_storage_.reserve(bytes);
+
     size_t offset = 0;
-    copy_parameters(params, params_, offset);
-    copy_parameters(qweights, qweight_params_, offset);
-    copy_parameters(scales, scales_params_, offset);
-    copy_parameters(qzeros, qzeros_params_, offset);
+    std::unordered_set<std::string> consumed_dense, consumed_q, consumed_s, consumed_z;
+    std::unordered_map<SourceBlobKey, size_t, SourceBlobHash> dedup_dense;
+
+    // 1. Copy token_embeddings first so tied lm_head always hits dedup_dense.
+    if (auto it = params.find("token_embeddings.weight"); it != params.end()) {
+      copy_single_tensor(it->first, it->second, params_, offset, &dedup_dense);
+      consumed_dense.insert(it->first);
+    }
+
+    // 2. Copy contiguous packed QKV and Gate+Up groups (zero extra VRAM).
+    for (size_t i = 0; i < config_.n_layers; ++i) {
+      const auto s = std::to_string(i);
+      const auto p = "layers." + s + ".";
+      const std::vector<std::string> qkv_keys{"wq" + s, "wk" + s, "wv" + s};
+      if (pack_qkv_dense[i]) {
+        copy_packed_group(qkv_keys, params, params_, consumed_dense, offset);
+      } else if (pack_qkv_awq[i]) {
+        copy_packed_group(qkv_keys, qweights, qweight_params_, consumed_q, offset);
+        copy_packed_group(qkv_keys, scales, scales_params_, consumed_s, offset);
+        copy_packed_group(qkv_keys, qzeros, qzeros_params_, consumed_z, offset);
+      }
+      if (pack_qkv_bias[i]) {
+        copy_packed_group({p + "self_attn.q_proj.bias", p + "self_attn.k_proj.bias",
+                           p + "self_attn.v_proj.bias"},
+                          params, params_, consumed_dense, offset);
+      }
+
+      const std::vector<std::string> gu_keys{"w_gate" + s, "w_up" + s};
+      if (pack_gu_dense[i]) {
+        copy_packed_group(gu_keys, params, params_, consumed_dense, offset);
+      } else if (pack_gu_awq[i]) {
+        copy_packed_group(gu_keys, qweights, qweight_params_, consumed_q, offset);
+        copy_packed_group(gu_keys, scales, scales_params_, consumed_s, offset);
+        copy_packed_group(gu_keys, qzeros, qzeros_params_, consumed_z, offset);
+      }
+      if (pack_gu_bias[i]) {
+        copy_packed_group({p + "mlp.gate_proj.bias", p + "mlp.up_proj.bias"}, params, params_,
+                          consumed_dense, offset);
+      }
+    }
+
+    // 3. Copy remaining parameters (lm_head shares embedding VRAM if tied).
+    for (const auto& entry : params) {
+      if (!consumed_dense.count(entry.first)) {
+        copy_single_tensor(entry.first, entry.second, params_, offset, &dedup_dense);
+      }
+    }
+    for (const auto& entry : qweights) {
+      if (!consumed_q.count(entry.first)) {
+        copy_single_tensor(entry.first, entry.second, qweight_params_, offset, nullptr);
+      }
+    }
+    for (const auto& entry : scales) {
+      if (!consumed_s.count(entry.first)) {
+        copy_single_tensor(entry.first, entry.second, scales_params_, offset, nullptr);
+      }
+    }
+    for (const auto& entry : qzeros) {
+      if (!consumed_z.count(entry.first)) {
+        copy_single_tensor(entry.first, entry.second, qzeros_params_, offset, nullptr);
+      }
+    }
+
     if (!verify_params()) throw std::invalid_argument("Qwen3 model parameter verification failed");
-    prepare_layers();
+    prepare_layers(pack_qkv_dense, pack_qkv_awq, pack_qkv_bias, pack_gu_dense, pack_gu_awq,
+                   pack_gu_bias);
     initialize_rope();
     const auto status = cudaStreamSynchronize(nullptr);
     if (status != cudaSuccess)
@@ -334,7 +549,6 @@ class Qwen3Model {
         throw std::invalid_argument("Qwen3 AWQ input width must be divisible by group_size: " +
                                     name);
       }
-      // The executing AWQ kernel consumes contiguous N-major packing.
       const size_t groups = input / config_.group_size;
       require_shape(*weight.qweight(), {output, (input + 7) / 8}, name + ".qweight");
       require_shape(*weight.qzeros(), {output, (groups + 7) / 8}, name + ".qzeros");
@@ -360,7 +574,25 @@ class Qwen3Model {
     return result;
   }
 
-  void prepare_layers() {
+  PreparedLinear<T> make_packed_linear(const PreparedLinear<T>& first, size_t total_output,
+                                       bool has_packed_bias) const {
+    PreparedLinear<T> packed = first;
+    if (packed.quantized) {
+      packed.awq.output_features = static_cast<int>(total_output);
+      if (!has_packed_bias) packed.awq.bias = nullptr;
+    } else {
+      packed.dense.output_features = static_cast<int>(total_output);
+      if (!has_packed_bias) packed.dense.bias = nullptr;
+    }
+    return packed;
+  }
+
+  void prepare_layers(const std::vector<bool>& pack_qkv_dense,
+                      const std::vector<bool>& pack_qkv_awq,
+                      const std::vector<bool>& pack_qkv_bias,
+                      const std::vector<bool>& pack_gu_dense,
+                      const std::vector<bool>& pack_gu_awq,
+                      const std::vector<bool>& pack_gu_bias) {
     require_shape(embedding(), {config_.vocab_size, config_.hidden_size},
                   "token_embeddings.weight");
     require_contiguous(embedding(), "token_embeddings.weight");
@@ -383,27 +615,39 @@ class Qwen3Model {
         require_contiguous(tensor, key);
         return borrow_tensor_view<1>(tensor);
       };
-      layers_.push_back(
-          {prepared_linear("wq" + suffix, config_.hidden_size, q_width,
-                           optional_parameter(prefix + "self_attn.q_proj.bias", q_width)),
-           prepared_linear("wk" + suffix, config_.hidden_size, kv_width,
-                           optional_parameter(prefix + "self_attn.k_proj.bias", kv_width)),
-           prepared_linear("wv" + suffix, config_.hidden_size, kv_width,
-                           optional_parameter(prefix + "self_attn.v_proj.bias", kv_width)),
-           prepared_linear(
-               "wo" + suffix, q_width, config_.hidden_size,
-               optional_parameter(prefix + "self_attn.o_proj.bias", config_.hidden_size)),
-           prepared_linear(
-               "w_gate" + suffix, config_.hidden_size, config_.intermediate_size,
-               optional_parameter(prefix + "mlp.gate_proj.bias", config_.intermediate_size)),
-           prepared_linear(
-               "w_up" + suffix, config_.hidden_size, config_.intermediate_size,
-               optional_parameter(prefix + "mlp.up_proj.bias", config_.intermediate_size)),
-           prepared_linear("w_down" + suffix, config_.intermediate_size, config_.hidden_size,
-                           optional_parameter(prefix + "mlp.down_proj.bias", config_.hidden_size)),
-           norm("rms_att_w", config_.hidden_size), norm("rms_ffn_w", config_.hidden_size),
-           config_.qk_norm ? norm("q_norm", config_.head_dim) : TensorView<const T, 1>{},
-           config_.qk_norm ? norm("k_norm", config_.head_dim) : TensorView<const T, 1>{}});
+      Layer layer{
+          prepared_linear("wq" + suffix, config_.hidden_size, q_width,
+                          optional_parameter(prefix + "self_attn.q_proj.bias", q_width)),
+          prepared_linear("wk" + suffix, config_.hidden_size, kv_width,
+                          optional_parameter(prefix + "self_attn.k_proj.bias", kv_width)),
+          prepared_linear("wv" + suffix, config_.hidden_size, kv_width,
+                          optional_parameter(prefix + "self_attn.v_proj.bias", kv_width)),
+          prepared_linear(
+              "wo" + suffix, q_width, config_.hidden_size,
+              optional_parameter(prefix + "self_attn.o_proj.bias", config_.hidden_size)),
+          prepared_linear(
+              "w_gate" + suffix, config_.hidden_size, config_.intermediate_size,
+              optional_parameter(prefix + "mlp.gate_proj.bias", config_.intermediate_size)),
+          prepared_linear(
+              "w_up" + suffix, config_.hidden_size, config_.intermediate_size,
+              optional_parameter(prefix + "mlp.up_proj.bias", config_.intermediate_size)),
+          prepared_linear("w_down" + suffix, config_.intermediate_size, config_.hidden_size,
+                          optional_parameter(prefix + "mlp.down_proj.bias", config_.hidden_size)),
+          std::nullopt,
+          std::nullopt,
+          norm("rms_att_w", config_.hidden_size),
+          norm("rms_ffn_w", config_.hidden_size),
+          config_.qk_norm ? norm("q_norm", config_.head_dim) : TensorView<const T, 1>{},
+          config_.qk_norm ? norm("k_norm", config_.head_dim) : TensorView<const T, 1>{}};
+
+      if (pack_qkv_dense[index] || pack_qkv_awq[index]) {
+        layer.qkv = make_packed_linear(layer.q, q_width + 2 * kv_width, pack_qkv_bias[index]);
+      }
+      if (pack_gu_dense[index] || pack_gu_awq[index]) {
+        layer.gate_up =
+            make_packed_linear(layer.gate, 2 * config_.intermediate_size, pack_gu_bias[index]);
+      }
+      layers_.push_back(std::move(layer));
     }
   }
 
@@ -437,6 +681,7 @@ class Qwen3Model {
 
   const Qwen3Config config_;
   const int cuda_device_id_ = current_cuda_device();
+  bool tied_output_weight_ = false;
   CudaWorkspaceArena weight_storage_;
   CudaWorkspaceArena rope_storage_;
   Parameters params_;

@@ -57,6 +57,15 @@ class Qwen3Session : public BaseModel, public SpeculativeModel<T> {
   void synchronize() const override;
   bool graph_enabled() const { return use_cuda_graph_; }
   void set_graph_enabled(bool);
+  size_t weight_storage_bytes() const { return model_->weight_storage_bytes(); }
+  bool tied_output_weight() const { return model_->tied_output_weight(); }
+  // Fast single-sync host-token generation helpers for InferenceEngine:
+  // upload + compute + sample + 4-byte pinned D2H in one session-stream sync.
+  uint32_t prefill_and_sample_host(const uint32_t* host_tokens, size_t rows, KVCache<T>& cache,
+                                   float temperature, float top_p, size_t top_k,
+                                   curandState* states);
+  uint32_t decode_and_sample_host(uint32_t token, KVCache<T>& cache, float temperature,
+                                  float top_p, size_t top_k, curandState* states);
   size_t decode_workspace_bytes() const { return decode_workspace_.capacity_bytes(); }
   size_t decode_unaliased_bytes() const { return decode_plan_.unaliased_bytes(); }
   size_t decode_reused_bytes() const { return decode_plan_.reused_bytes(); }
@@ -119,7 +128,14 @@ class Qwen3Session : public BaseModel, public SpeculativeModel<T> {
   TensorView<T, 2> execute_host_tokens(const uint32_t*, size_t, bool);
   void run(TensorView<const uint32_t, 1>, KVCache<T>&, DecoderBuffers<T>&, const DecoderStep&);
   void capture_graph(KVCache<T>&);
+  void capture_greedy_graph(KVCache<T>&);
   uint32_t* sample_logits(TensorView<const T, 2>, float, float, size_t, curandState*);
+  struct PinnedControl {
+    uint32_t input_token = 0;
+    uint32_t sampled_token = 0;
+    size_t offset = 0;
+    int length = 0;
+  };
   std::shared_ptr<const Qwen3Model<T>> model_;
   std::unique_ptr<KVCache<T>> managed_cache_;
   bool history_ready_ = false, use_cuda_graph_ = false;
@@ -135,6 +151,9 @@ class Qwen3Session : public BaseModel, public SpeculativeModel<T> {
   TensorView<float, 1> sampled_probability_{};
   cudaGraph_t graph_ = nullptr;
   cudaGraphExec_t graph_exec_ = nullptr;
+  cudaGraph_t graph_greedy_ = nullptr;
+  cudaGraphExec_t graph_greedy_exec_ = nullptr;
+  PinnedControl* pinned_control_ = nullptr;
   size_t* device_offset_ = nullptr;
   int* device_lengths_ = nullptr;
   int* device_pingpong_ = nullptr;

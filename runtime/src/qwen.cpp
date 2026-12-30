@@ -267,8 +267,12 @@ void QwenModel<T>::reserve_cpu_workspace(CpuWorkspace& workspace, size_t rows) {
     if (rows <= workspace.rows) {
         auto& b = workspace.buffers;
         for (auto* view : {&b.residual, &b.attention_norm, &b.ffn_norm, &b.final_norm,
-                           &b.q, &b.k, &b.v, &b.attention, &b.projected, &b.gate,
-                           &b.up, &b.ffn, &b.logits}) view->shape[0] = rows;
+                           &b.qkv, &b.q, &b.k, &b.v, &b.attention, &b.projected, &b.gate_up,
+                           &b.gate, &b.up, &b.ffn, &b.logits}) view->shape[0] = rows;
+        const size_t kv_dim = config_.n_kv_heads * config_.head_dim;
+        b.k.data = b.qkv.data;
+        b.v.data = b.qkv.data + rows * kv_dim;
+        b.up.data = b.gate_up.data + rows * config_.intermediate_size;
         return;
     }
     auto plan = plan_decoder_workspace<T>(config_, rows);
@@ -277,13 +281,20 @@ void QwenModel<T>::reserve_cpu_workspace(CpuWorkspace& workspace, size_t rows) {
     auto take = [&](const char* name, size_t width) -> TensorView<T, 2> {
         return {workspace.storage.data() + plan.at(name).offset / sizeof(T), {rows, width}, {width, 1}};
     };
+    const size_t q_dim = config_.n_heads * config_.head_dim;
+    const size_t kv_dim = config_.n_kv_heads * config_.head_dim;
+    auto qkv = take("qkv", q_dim + 2 * kv_dim);
+    TensorView<T, 2> k_view{qkv.data, {rows, kv_dim}, {kv_dim, 1}};
+    TensorView<T, 2> v_view{qkv.data + rows * kv_dim, {rows, kv_dim}, {kv_dim, 1}};
+    auto gate_up = take("gate_up", 2 * config_.intermediate_size);
+    TensorView<T, 2> up_view{gate_up.data + rows * config_.intermediate_size,
+                             {rows, config_.intermediate_size}, {config_.intermediate_size, 1}};
     workspace.buffers = {
         take("residual", config_.hidden_size), take("attention_norm", config_.hidden_size),
         take("ffn_norm", config_.hidden_size), take("final_norm", config_.hidden_size),
-        take("q", config_.n_heads * config_.head_dim), take("k", config_.n_kv_heads * config_.head_dim),
-        take("v", config_.n_kv_heads * config_.head_dim), take("attention", config_.n_heads * config_.head_dim),
-        take("projected", config_.hidden_size), take("gate", config_.intermediate_size),
-        take("up", config_.intermediate_size), take("ffn", config_.hidden_size), take("logits", config_.vocab_size), {}
+        qkv, take("q", q_dim), k_view, v_view, take("attention", q_dim),
+        take("projected", config_.hidden_size), gate_up, take("gate", config_.intermediate_size),
+        up_view, take("ffn", config_.hidden_size), take("logits", config_.vocab_size), {}
     };
     workspace.plan = std::move(plan);
     workspace.rows = rows;

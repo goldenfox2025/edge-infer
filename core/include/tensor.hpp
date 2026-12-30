@@ -146,6 +146,24 @@ class Tensor {
     result.gpu_data_ = std::shared_ptr<T>(pointer, [](T*) {});
     return result;
   }
+  // Borrow immutable host storage (such as an mmap'd safetensors slice) with a
+  // shared lifetime token so Qwen3Model can H2D-copy without an intermediate CPU copy.
+  static Tensor from_borrowed_host(const T* pointer, const std::vector<size_t>& shape,
+                                   std::shared_ptr<const void> owner = {}) {
+    Tensor result;
+    result.shape_ = shape;
+    result.strides_ = dense_strides(shape);
+    result.length_ = count(shape);
+    result.device_ = Device::CPU;
+    if (!pointer && result.length_)
+      throw std::invalid_argument("Tensor host borrowing requires non-null storage");
+    if (owner) {
+      result.host_borrowed_ = std::shared_ptr<T>(std::move(owner), const_cast<T*>(pointer));
+    } else {
+      result.host_borrowed_ = std::shared_ptr<T>(const_cast<T*>(pointer), [](T*) {});
+    }
+    return result;
+  }
   template <typename U>
   static Tensor combine_gpu_ptrs(const std::vector<U*>& pointers, Device device = Device::CUDA) {
     static_assert(sizeof(U) == sizeof(T), "Token pointer element size mismatch");
@@ -171,11 +189,15 @@ class Tensor {
   const std::vector<size_t>& sizes() const noexcept { return shape_; }
   const std::vector<size_t>& strides() const noexcept { return strides_; }
   T* data_ptr() noexcept {
-    T* base = device_ == Device::CPU ? (data_ ? data_->data() : nullptr) : gpu_data_.get();
+    T* base = device_ == Device::CPU
+                  ? (data_ ? data_->data() : host_borrowed_.get())
+                  : gpu_data_.get();
     return offset_ ? base + offset_ : base;
   }
   const T* data_ptr() const noexcept {
-    const T* base = device_ == Device::CPU ? (data_ ? data_->data() : nullptr) : gpu_data_.get();
+    const T* base = device_ == Device::CPU
+                        ? (data_ ? data_->data() : host_borrowed_.get())
+                        : gpu_data_.get();
     return offset_ ? base + offset_ : base;
   }
   bool is_contiguous() const noexcept {
@@ -251,6 +273,7 @@ class Tensor {
     }
     gpu_data_ = std::move(storage);
     data_.reset();
+    host_borrowed_.reset();
     offset_ = 0;
     strides_ = dense_strides(shape_);
     device_ = Device::CUDA;
@@ -260,6 +283,7 @@ class Tensor {
     if (device_ == Device::CPU) return *this;
     auto storage = std::make_shared<std::vector<T>>(host_values());
     data_ = std::move(storage);
+    host_borrowed_.reset();
     gpu_data_.reset();
     offset_ = 0;
     strides_ = dense_strides(shape_);
@@ -269,6 +293,7 @@ class Tensor {
 
  private:
   std::shared_ptr<std::vector<T>> data_;
+  std::shared_ptr<T> host_borrowed_;
   std::shared_ptr<T> gpu_data_;
   std::vector<size_t> shape_, strides_;
   size_t offset_ = 0, length_ = 0;

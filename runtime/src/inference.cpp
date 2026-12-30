@@ -8,8 +8,26 @@
 #include "common.hpp"
 #include "operators/cuda/random.hpp"
 #include "operators/cuda/execution.hpp"
+#include "qwen.hpp"
+#include "qwen3.hpp"
 
 namespace {
+
+template <typename T>
+Qwen3Session<T>* resolve_cuda_session(BaseModel* model) noexcept {
+  if (!model || model->device() != Device::CUDA) return nullptr;
+  if (auto* session = dynamic_cast<Qwen3Session<T>*>(model)) return session;
+  if (auto* qwen = dynamic_cast<QwenModel<T>*>(model)) return qwen->cuda_session();
+  return nullptr;
+}
+
+template <typename T>
+const Qwen3Session<T>* resolve_cuda_session(const BaseModel* model) noexcept {
+  if (!model || model->device() != Device::CUDA) return nullptr;
+  if (const auto* session = dynamic_cast<const Qwen3Session<T>*>(model)) return session;
+  if (const auto* qwen = dynamic_cast<const QwenModel<T>*>(model)) return qwen->cuda_session();
+  return nullptr;
+}
 
 uint32_t read_token_from_device(uint32_t* token_ptr, Device device) {
   if (!token_ptr) throw std::runtime_error("Model returned a null token pointer");
@@ -299,9 +317,28 @@ InferenceEngine<T>::~InferenceEngine() {
 }
 
 template <typename T>
+bool InferenceEngine<T>::graph_enabled() const {
+  require_valid();
+  if (const auto* session = resolve_cuda_session<T>(model_.get())) {
+    return session->graph_enabled();
+  }
+  return false;
+}
+
+template <typename T>
+void InferenceEngine<T>::set_graph_enabled(bool enabled) {
+  require_valid();
+  if (auto* session = resolve_cuda_session<T>(model_.get())) {
+    EngineDeviceScope device_scope(cuda_device_id_);
+    session->set_graph_enabled(enabled);
+  }
+}
+
+template <typename T>
 uint32_t* InferenceEngine<T>::generate_next_token(ThreadPool& thread_pool, uint32_t* input_ids,
                                                 float temperature, float top_p, size_t top_k) {
   require_valid();
+  cached_tokens_.clear();
   if (!input_ids) throw std::invalid_argument("Decode requires a token pointer");
   validate_request_sampling(*model_, device_, temperature, top_p, top_k);
   if (kv_cache_.size() >= kv_cache_.get_max_seq_len())
@@ -377,6 +414,85 @@ void InferenceEngine<T>::generate_with_callback(const std::vector<uint32_t>& inp
   if (limit <= input_ids.size()) return;
   for (auto token : input_ids) validate_token_id(model_.get(), token, "prompt");
   validate_request_sampling(*model_, device_, temperature, top_p, top_k);
+
+  // Fast single-sync CUDA path with graph-captured decode+sampling and exact
+  // multi-turn prefix KV-cache reuse for Qwen3 / Qwen2 / Llama CUDA sessions.
+  if (auto* fast_session = resolve_cuda_session<T>(model_.get())) {
+    if (benchmark_mode_) {
+      reset();
+      warmup(benchmark_warmup_tokens_, true, temperature, top_p, top_k);
+    }
+    size_t prefix_len = 0;
+    if (prefix_reuse_enabled_ && !cached_tokens_.empty() &&
+        cached_tokens_.size() == kv_cache_.size()) {
+      const size_t max_match = std::min(cached_tokens_.size(), input_ids.size() - 1);
+      while (prefix_len < max_match && cached_tokens_[prefix_len] == input_ids[prefix_len]) {
+        ++prefix_len;
+      }
+    }
+    {
+      EngineDeviceScope device_scope(cuda_device_id_);
+      try {
+        fast_session->synchronize();
+      } catch (...) {
+        valid_ = false;
+        throw;
+      }
+    }
+    if (prefix_len == 0) {
+      kv_cache_.clear();
+      cached_tokens_.clear();
+    } else {
+      cached_tokens_.resize(prefix_len);
+    }
+    last_prefix_reuse_tokens_ = prefix_len;
+    last_prefill_tokens_ = input_ids.size() - prefix_len;
+
+    try {
+      uint32_t token = 0;
+      {
+        EngineDeviceScope device_scope(cuda_device_id_);
+        kv_cache_.resize(input_ids.size());
+        token = fast_session->prefill_and_sample_host(
+            input_ids.data() + prefix_len, input_ids.size() - prefix_len, kv_cache_,
+            temperature, top_p, top_k, d_states);
+      }
+      cached_tokens_ = input_ids;
+      has_warmed_up_ = true;
+
+      size_t total_length = input_ids.size();
+      while (true) {
+        validate_token_id(model_.get(), token, "generation");
+        ++total_length;
+        if (token == model_->get_eos_token_id()) break;
+        callback(token);
+        if (total_length >= limit || kv_cache_.size() >= kv_cache_.get_max_seq_len()) break;
+        const uint32_t input_token = token;
+        {
+          EngineDeviceScope device_scope(cuda_device_id_);
+          kv_cache_.resize(kv_cache_.size() + 1);
+          token = fast_session->decode_and_sample_host(input_token, kv_cache_, temperature, top_p,
+                                                       top_k, d_states);
+        }
+        cached_tokens_.push_back(input_token);
+      }
+      return;
+    } catch (...) {
+      const auto original_error = std::current_exception();
+      cached_tokens_.clear();
+      try {
+        EngineDeviceScope device_scope(cuda_device_id_);
+        model_->synchronize();
+      } catch (...) {
+        valid_ = false;
+      }
+      if (valid_) kv_cache_.clear();
+      std::rethrow_exception(original_error);
+    }
+  }
+
+  last_prefix_reuse_tokens_ = 0;
+  last_prefill_tokens_ = input_ids.size();
   reset();
   if (device_ == Device::CUDA)
     warmup(benchmark_mode_ ? benchmark_warmup_tokens_ : 64, benchmark_mode_, temperature, top_p, top_k);
@@ -436,6 +552,7 @@ void InferenceEngine<T>::reset() {
   EngineDeviceScope device_scope(device_ == Device::CUDA ? cuda_device_id_ : -1);
   try { model_->synchronize(); } catch (...) { valid_ = false; throw; }
   kv_cache_.clear();
+  cached_tokens_.clear();
 }
 
 template <typename T>

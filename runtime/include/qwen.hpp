@@ -73,6 +73,14 @@ class QwenModel : public BaseModel, public SpeculativeModel<T> {
         return device_ == Device::CUDA ? prefill_cuda(in, kv) : prefill_generic(in, kv);
     }
     void set_sample_mode(SampleMode mode) { sample_mode_ = mode; }
+    Qwen3Session<T>* cuda_session() noexcept {
+        return (device_ == Device::CUDA && sample_mode_ == SampleMode::GPU) ? cuda_session_.get()
+                                                                            : nullptr;
+    }
+    const Qwen3Session<T>* cuda_session() const noexcept {
+        return (device_ == Device::CUDA && sample_mode_ == SampleMode::GPU) ? cuda_session_.get()
+                                                                            : nullptr;
+    }
     uint32_t sample_cpu(TensorView<const T, 2>, float, float, size_t);
     uint32_t sample_cpu(const Tensor<T>& logits, float temperature, float top_p, size_t top_k) {
         return sample_cpu(borrow_tensor_view<2>(logits), temperature, top_p, top_k);

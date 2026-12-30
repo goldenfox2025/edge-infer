@@ -153,6 +153,12 @@ class infer_base {
   virtual size_t context_capacity() const {
     throw std::logic_error("This executor does not expose context capacity");
   }
+  virtual bool graph_enabled() const { return false; }
+  virtual void set_graph_enabled(bool) {}
+  virtual bool prefix_reuse_enabled() const { return false; }
+  virtual void set_prefix_reuse_enabled(bool) {}
+  virtual size_t last_prefix_reuse_tokens() const { return 0; }
+  virtual size_t last_prefill_tokens() const { return 0; }
 };
 template <typename T>
 class InferenceEngine : public infer_base {
@@ -190,6 +196,15 @@ class InferenceEngine : public infer_base {
     require_valid();
     return kv_cache_.get_max_seq_len();
   }
+  bool graph_enabled() const override;
+  void set_graph_enabled(bool enabled) override;
+  bool prefix_reuse_enabled() const override { return prefix_reuse_enabled_; }
+  void set_prefix_reuse_enabled(bool enabled) override {
+    prefix_reuse_enabled_ = enabled;
+    if (!enabled) cached_tokens_.clear();
+  }
+  size_t last_prefix_reuse_tokens() const override { return last_prefix_reuse_tokens_; }
+  size_t last_prefill_tokens() const override { return last_prefill_tokens_; }
 
   // CUDA warmup
   // warmup_tokens: token count for warmup
@@ -233,4 +248,8 @@ class InferenceEngine : public infer_base {
   // Benchmark settings
   bool benchmark_mode_;
   size_t benchmark_warmup_tokens_;
+  bool prefix_reuse_enabled_ = true;
+  std::vector<uint32_t> cached_tokens_;
+  size_t last_prefix_reuse_tokens_ = 0;
+  size_t last_prefill_tokens_ = 0;
 };

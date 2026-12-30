@@ -8,7 +8,8 @@
 namespace {
 bool graph_default() {
   const char* v = std::getenv("EDGE_INFER_ENABLE_QWEN3_GRAPH");
-  return v && v[0] == '1' && v[1] == '\0';
+  if (!v) return true;  // Default ON for low-overhead single-user CUDA decode.
+  return !(v[0] == '0' && v[1] == '\0');
 }
 TensorView<const uint32_t, 1> tokens_from(const Tensor<uint32_t>* in) {
   if (!in || in->device() != Device::CUDA)
@@ -84,6 +85,8 @@ void Qwen3Session<T>::initialize() {
       sampling_storage_.template ptr_at<uint32_t>(sampling_plan_.total_bytes), {1}, {1}};
   sampled_probability_ = {
       sampling_storage_.template ptr_at<float>(sampling_plan_.total_bytes + 256), {1}, {1}};
+  CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&pinned_control_), sizeof(PinnedControl)));
+  new (pinned_control_) PinnedControl{};
   host_ids_.resize(1);
   bound_bases_.reserve(c.n_layers);
   synchronize();
@@ -95,6 +98,14 @@ void Qwen3Session<T>::release() noexcept {
   cudaGetDevice(&prev);
   if (prev != model_->cuda_device_id()) cudaSetDevice(model_->cuda_device_id());
   if (context_.stream) cudaStreamSynchronize(context_.stream);
+  if (graph_greedy_exec_) {
+    cudaGraphExecDestroy(graph_greedy_exec_);
+    graph_greedy_exec_ = nullptr;
+  }
+  if (graph_greedy_) {
+    cudaGraphDestroy(graph_greedy_);
+    graph_greedy_ = nullptr;
+  }
   if (graph_exec_) {
     cudaGraphExecDestroy(graph_exec_);
     graph_exec_ = nullptr;
@@ -102,6 +113,10 @@ void Qwen3Session<T>::release() noexcept {
   if (graph_) {
     cudaGraphDestroy(graph_);
     graph_ = nullptr;
+  }
+  if (pinned_control_) {
+    cudaFreeHost(pinned_control_);
+    pinned_control_ = nullptr;
   }
   managed_cache_.reset();
   decode_workspace_.release();
@@ -554,6 +569,130 @@ TensorView<T, 2> Qwen3Session<T>::forward_for_graph_logits_only(const Tensor<uin
   if (!kv) throw std::invalid_argument("Session requires typed cache");
   return execute(tokens_from(in), *kv, false, true);
 }
+template <typename T>
+void Qwen3Session<T>::capture_greedy_graph(KVCache<T>& cache) {
+  DecoderStep step{host_offset_,   host_offset_,    DecoderMode::Graph, device_offset_,
+                   device_offset_, device_lengths_, device_pingpong_};
+  op::cuda::bind_execution_context(context_);
+  run(graph_input_.as_const(), cache, decode_buffers_, step);
+  op::cuda::sample<T>(context_, decode_buffers_.logits.as_const(), sampled_token_,
+                      sampled_probability_, sampling_scratch_, sampling_plan_, 0.0f, 1.0f, 1,
+                      nullptr);
+  synchronize();
+  CUDA_CHECK(cudaStreamBeginCapture(context_.stream, cudaStreamCaptureModeThreadLocal));
+  bool capturing = true;
+  try {
+    run(graph_input_.as_const(), cache, decode_buffers_, step);
+    op::cuda::sample<T>(context_, decode_buffers_.logits.as_const(), sampled_token_,
+                        sampled_probability_, sampling_scratch_, sampling_plan_, 0.0f, 1.0f, 1,
+                        nullptr);
+    auto status = cudaStreamEndCapture(context_.stream, &graph_greedy_);
+    capturing = false;
+    CUDA_CHECK(status);
+    CUDA_CHECK(cudaGraphInstantiate(&graph_greedy_exec_, graph_greedy_, nullptr, nullptr, 0));
+  } catch (...) {
+    if (capturing) cudaStreamEndCapture(context_.stream, &graph_greedy_);
+    if (graph_greedy_exec_) {
+      cudaGraphExecDestroy(graph_greedy_exec_);
+      graph_greedy_exec_ = nullptr;
+    }
+    if (graph_greedy_) {
+      cudaGraphDestroy(graph_greedy_);
+      graph_greedy_ = nullptr;
+    }
+    throw;
+  }
+}
+
+template <typename T>
+uint32_t Qwen3Session<T>::prefill_and_sample_host(const uint32_t* host_tokens, size_t rows,
+                                                  KVCache<T>& cache, float temperature,
+                                                  float top_p, size_t top_k, curandState* states) {
+  require_usable();
+  op::cuda::validate_sampling_policy(get_vocab_size(), temperature, top_p, top_k,
+                                     states != nullptr);
+  if (!host_tokens || !rows) throw std::invalid_argument("Host prefill requires tokens");
+  for (size_t i = 0; i < rows; ++i)
+    if (host_tokens[i] >= get_vocab_size()) throw std::invalid_argument("Token exceeds vocabulary");
+  validate_cache(&cache, rows, false);
+  bind_cache(&cache);
+  const size_t offset = cache.size() - rows;
+  prepare_prefill(rows, DecoderOutput::Logits);
+  host_token_storage_.reserve(rows * sizeof(uint32_t));
+  uint32_t* dev_tokens = host_token_storage_.template ptr_at<uint32_t>(0);
+  try {
+    CUDA_CHECK(cudaMemcpyAsync(dev_tokens, host_tokens, rows * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, context_.stream));
+    op::cuda::bind_execution_context(context_);
+    run({dev_tokens, {rows}, {1}}, cache, prefill_buffers_, {offset, offset, DecoderMode::Prefill});
+    auto last_row = prefill_buffers_.logits
+                        .subview({rows - 1, 0}, {1, prefill_buffers_.logits.shape[1]})
+                        .as_const();
+    op::cuda::sample<T>(context_, last_row, sampled_token_, sampled_probability_, sampling_scratch_,
+                        sampling_plan_, temperature, top_p, top_k, states);
+    CUDA_CHECK(cudaMemcpyAsync(&pinned_control_->sampled_token, sampled_token_.data,
+                               sizeof(uint32_t), cudaMemcpyDeviceToHost, context_.stream));
+    synchronize();
+    return pinned_control_->sampled_token;
+  } catch (...) {
+    drain_failed_execution(&cache);
+    throw;
+  }
+}
+
+template <typename T>
+uint32_t Qwen3Session<T>::decode_and_sample_host(uint32_t token, KVCache<T>& cache,
+                                                 float temperature, float top_p, size_t top_k,
+                                                 curandState* states) {
+  require_usable();
+  op::cuda::validate_sampling_policy(get_vocab_size(), temperature, top_p, top_k,
+                                     states != nullptr);
+  if (token >= get_vocab_size()) throw std::invalid_argument("Token exceeds vocabulary");
+  validate_cache(&cache, 1, true);
+  bind_cache(&cache);
+  const size_t offset = cache.size() - 1;
+  const bool greedy = (temperature <= 0.0f || std::min(top_k, get_vocab_size()) == 1);
+  try {
+    pinned_control_->input_token = token;
+    pinned_control_->offset = offset;
+    pinned_control_->length = static_cast<int>(cache.size());
+    host_offset_ = offset;
+    host_length_ = static_cast<int>(cache.size());
+
+    CUDA_CHECK(cudaMemcpyAsync(graph_input_.data, &pinned_control_->input_token, sizeof(uint32_t),
+                               cudaMemcpyHostToDevice, context_.stream));
+    if (use_cuda_graph_) {
+      CUDA_CHECK(cudaMemcpyAsync(device_offset_, &pinned_control_->offset, sizeof(size_t),
+                                 cudaMemcpyHostToDevice, context_.stream));
+      CUDA_CHECK(cudaMemcpyAsync(device_lengths_, &pinned_control_->length, sizeof(int),
+                                 cudaMemcpyHostToDevice, context_.stream));
+      if (greedy) {
+        if (!graph_greedy_exec_) capture_greedy_graph(cache);
+        CUDA_CHECK(cudaGraphLaunch(graph_greedy_exec_, context_.stream));
+      } else {
+        if (!graph_exec_) capture_graph(cache);
+        CUDA_CHECK(cudaGraphLaunch(graph_exec_, context_.stream));
+        op::cuda::sample<T>(context_, decode_buffers_.logits.as_const(), sampled_token_,
+                            sampled_probability_, sampling_scratch_, sampling_plan_, temperature,
+                            top_p, top_k, states);
+      }
+    } else {
+      op::cuda::bind_execution_context(context_);
+      run(graph_input_.as_const(), cache, decode_buffers_, {offset, offset, DecoderMode::Decode});
+      op::cuda::sample<T>(context_, decode_buffers_.logits.as_const(), sampled_token_,
+                          sampled_probability_, sampling_scratch_, sampling_plan_, temperature,
+                          top_p, top_k, states);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(&pinned_control_->sampled_token, sampled_token_.data,
+                               sizeof(uint32_t), cudaMemcpyDeviceToHost, context_.stream));
+    synchronize();
+    return pinned_control_->sampled_token;
+  } catch (...) {
+    drain_failed_execution(&cache);
+    throw;
+  }
+}
+
 template <typename T>
 uint32_t* Qwen3Session<T>::sample_logits(TensorView<const T, 2> logits, float temp, float p,
                                          size_t k, curandState* states) {

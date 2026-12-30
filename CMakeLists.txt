@@ -40,6 +40,7 @@ add_subdirectory(operators)
 
 if(EDGE_INFER_BUILD_RUNTIME)
   add_subdirectory(runtime)
+  add_subdirectory(apps)
 endif()
 
 if(EDGE_INFER_BUILD_PYTHON)

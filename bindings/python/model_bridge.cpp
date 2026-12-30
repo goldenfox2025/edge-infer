@@ -11,12 +11,14 @@
 #include <vector>
 
 #include "base_model.hpp"
+#include "checkpoint/safetensors_loader.hpp"
 #include "device_manager.hpp"
 #include "include/python_callback.hpp"
 #include "inference.hpp"
 #include "model_factory.hpp"
 #include "model_initializer.hpp"
 #include "speculative_decoder.hpp"
+#include "speech/qwen_tts_engine.hpp"
 
 namespace py = pybind11;
 
@@ -45,6 +47,19 @@ class PythonModel {
         config, weights, type_, parse_device(device));
   }
 
+  static std::shared_ptr<PythonModel> from_pretrained(
+      const std::string& model_path, const std::string& model_type,
+      const std::optional<std::string>& device) {
+    const ModelType parsed_type = model_type_from_string(model_type);
+    const Device parsed_device = parse_device(device);
+    std::shared_ptr<BaseModel> loaded;
+    {
+      py::gil_scoped_release release;
+      loaded = edge_infer::checkpoint::load_text_model(model_path, parsed_type, parsed_device);
+    }
+    return std::shared_ptr<PythonModel>(new PythonModel(std::move(loaded), parsed_type));
+  }
+
   std::shared_ptr<PythonSession> new_session(std::optional<size_t> capacity) const;
   std::shared_ptr<PythonSession> new_speculative_session(
       const PythonModel& draft, std::optional<size_t> capacity,
@@ -54,6 +69,8 @@ class PythonModel {
   std::string device() const { return device_name(prototype_->device()); }
 
  private:
+  PythonModel(std::shared_ptr<BaseModel> prototype, ModelType type)
+      : prototype_(std::move(prototype)), type_(type) {}
   friend class PythonSession;
   std::shared_ptr<BaseModel> prototype_;
   ModelType type_;
@@ -105,6 +122,27 @@ class PythonSession {
     edge_infer::python::RuntimeOperation operation(busy_);
     if (normal_engine_) normal_engine_->reset();
     if (speculative_engine_) speculative_engine_->reset();
+  }
+
+  bool graph_enabled() const {
+    return normal_engine_ ? normal_engine_->graph_enabled() : false;
+  }
+  void set_graph_enabled(bool enabled) {
+    edge_infer::python::RuntimeOperation operation(busy_);
+    if (normal_engine_) normal_engine_->set_graph_enabled(enabled);
+  }
+  bool prefix_reuse_enabled() const {
+    return normal_engine_ ? normal_engine_->prefix_reuse_enabled() : false;
+  }
+  void set_prefix_reuse_enabled(bool enabled) {
+    edge_infer::python::RuntimeOperation operation(busy_);
+    if (normal_engine_) normal_engine_->set_prefix_reuse_enabled(enabled);
+  }
+  size_t last_prefix_reuse_tokens() const {
+    return normal_engine_ ? normal_engine_->last_prefix_reuse_tokens() : 0;
+  }
+  size_t last_prefill_tokens() const {
+    return normal_engine_ ? normal_engine_->last_prefill_tokens() : 0;
   }
 
   size_t capacity() const { return capacity_; }
@@ -240,6 +278,105 @@ void generate_text_stream_speculative(
                     temperature, top_p, top_k);
 }
 
+class PythonTtsSession {
+ public:
+  PythonTtsSession(std::shared_ptr<const edge_infer::speech::QwenTtsModel> model,
+                   size_t max_context_tokens, bool enable_graph)
+      : num_codebooks_(model ? model->config().num_code_groups : 16),
+        session_(std::make_unique<edge_infer::speech::QwenTtsSession>(
+            std::move(model), max_context_tokens, enable_graph)) {}
+
+  edge_infer::speech::QwenTtsResult synthesize_custom_voice(
+      const std::vector<uint32_t>& input_ids, const std::string& speaker,
+      const std::string& language, bool non_streaming_mode, size_t max_new_tokens,
+      size_t min_new_tokens, float temperature, float top_p, size_t top_k,
+      float repetition_penalty, float subtalker_temperature, float subtalker_top_p,
+      size_t subtalker_top_k, uint64_t seed, py::object frame_callback) {
+    edge_infer::python::RuntimeOperation operation(busy_);
+    edge_infer::speech::QwenTtsGenerateOptions opts;
+    opts.speaker = speaker;
+    opts.language = language;
+    opts.non_streaming_mode = non_streaming_mode;
+    opts.max_new_tokens = max_new_tokens;
+    opts.min_new_tokens = min_new_tokens;
+    opts.temperature = temperature;
+    opts.top_p = top_p;
+    opts.top_k = top_k;
+    opts.repetition_penalty = repetition_penalty;
+    opts.subtalker_temperature = subtalker_temperature;
+    opts.subtalker_top_p = subtalker_top_p;
+    opts.subtalker_top_k = subtalker_top_k;
+    opts.seed = seed;
+
+    const bool has_cb = !frame_callback.is_none();
+    py::function cb_fn = has_cb ? py::cast<py::function>(frame_callback) : py::function{};
+    std::exception_ptr cb_error;
+
+    edge_infer::speech::QwenTtsSession::FrameCallback native_cb;
+    if (has_cb) {
+      native_cb = [&](const uint32_t* codes, size_t frame_idx) -> bool {
+        py::gil_scoped_acquire acquire;
+        try {
+          std::vector<uint32_t> vec(codes, codes + num_codebooks_);
+          py::object ret = cb_fn(vec, frame_idx);
+          if (ret.is_none()) return true;
+          return py::cast<bool>(ret);
+        } catch (...) {
+          cb_error = std::current_exception();
+          return false;
+        }
+      };
+    }
+
+    edge_infer::speech::QwenTtsResult result;
+    {
+      py::gil_scoped_release release;
+      result = session_->synthesize_custom_voice(input_ids, opts, std::move(native_cb));
+    }
+    if (cb_error) std::rethrow_exception(cb_error);
+    return result;
+  }
+
+  bool graph_enabled() const { return session_->graph_enabled(); }
+  void set_graph_enabled(bool enabled) {
+    edge_infer::python::RuntimeOperation operation(busy_);
+    session_->set_graph_enabled(enabled);
+  }
+  size_t capacity() const { return session_->capacity(); }
+
+ private:
+  size_t num_codebooks_ = 16;
+  std::unique_ptr<edge_infer::speech::QwenTtsSession> session_;
+  bool busy_ = false;
+};
+
+class PythonTtsModel {
+ public:
+  static std::shared_ptr<PythonTtsModel> from_pretrained(const std::string& model_path,
+                                                         size_t max_talker_positions) {
+    std::shared_ptr<edge_infer::speech::QwenTtsModel> loaded;
+    {
+      py::gil_scoped_release release;
+      loaded = edge_infer::speech::QwenTtsModel::from_pretrained(model_path, max_talker_positions);
+    }
+    return std::shared_ptr<PythonTtsModel>(new PythonTtsModel(std::move(loaded)));
+  }
+
+  std::shared_ptr<PythonTtsSession> new_session(size_t max_context_tokens, bool graph) const {
+    return std::make_shared<PythonTtsSession>(model_, max_context_tokens, graph);
+  }
+
+  std::vector<std::string> speakers() const { return model_->supported_speakers(); }
+  std::vector<std::string> languages() const { return model_->supported_languages(); }
+  size_t num_codebooks() const { return model_->config().num_code_groups; }
+  size_t weight_storage_bytes() const { return model_->weight_storage_bytes(); }
+
+ private:
+  explicit PythonTtsModel(std::shared_ptr<edge_infer::speech::QwenTtsModel> m)
+      : model_(std::move(m)) {}
+  std::shared_ptr<edge_infer::speech::QwenTtsModel> model_;
+};
+
 }  // namespace
 
 PYBIND11_MODULE(model_bridge, m) {
@@ -251,6 +388,14 @@ PYBIND11_MODULE(model_bridge, m) {
            py::arg("top_k") = 1,
            "Generate from a complete fresh prompt; max_length includes prompt tokens.")
       .def("reset", &PythonSession::reset, "Clear request state while retaining allocations.")
+      .def("set_graph_enabled", &PythonSession::set_graph_enabled, py::arg("enabled"),
+           "Enable or disable CUDA Graph decode execution.")
+      .def("set_prefix_reuse_enabled", &PythonSession::set_prefix_reuse_enabled, py::arg("enabled"),
+           "Enable or disable automatic exact prefix KV-cache reuse across turns.")
+      .def_property_readonly("graph_enabled", &PythonSession::graph_enabled)
+      .def_property_readonly("prefix_reuse_enabled", &PythonSession::prefix_reuse_enabled)
+      .def_property_readonly("last_prefix_reuse_tokens", &PythonSession::last_prefix_reuse_tokens)
+      .def_property_readonly("last_prefill_tokens", &PythonSession::last_prefill_tokens)
       .def_property_readonly("capacity", &PythonSession::capacity)
       .def_property_readonly("device", &PythonSession::device)
       .def_property_readonly("speculative", &PythonSession::speculative);
@@ -261,6 +406,10 @@ PYBIND11_MODULE(model_bridge, m) {
            py::arg("config"), py::arg("weights"),
            py::arg("model_type") = "llama", py::arg("device") = py::none(),
            "Prepare immutable model weights without a generation KV cache.")
+      .def_static("from_pretrained", &PythonModel::from_pretrained,
+                  py::arg("model_path"), py::arg("model_type") = "qwen3_awq",
+                  py::arg("device") = py::none(),
+                  "Load a local safetensors checkpoint directly into native runtime without PyTorch.")
       .def("new_session", &PythonModel::new_session,
            py::arg("capacity") = py::none(),
            "Create an independent session; default capacity is min(4096, model limit).")
@@ -291,4 +440,37 @@ PYBIND11_MODULE(model_bridge, m) {
         py::arg("temperature") = 1.0f, py::arg("top_p") = 0.9f,
         py::arg("top_k") = 1,
         "Generate from a complete prompt; top_k != 1 selects ordinary inference.");
+
+  py::class_<edge_infer::speech::QwenTtsResult>(m, "TtsResult")
+      .def_readonly("codes", &edge_infer::speech::QwenTtsResult::codes)
+      .def_readonly("num_frames", &edge_infer::speech::QwenTtsResult::num_frames)
+      .def_readonly("num_codebooks", &edge_infer::speech::QwenTtsResult::num_codebooks)
+      .def_readonly("prefill_ms", &edge_infer::speech::QwenTtsResult::prefill_ms)
+      .def_readonly("decode_ms", &edge_infer::speech::QwenTtsResult::decode_ms)
+      .def_readonly("stopped_by_eos", &edge_infer::speech::QwenTtsResult::stopped_by_eos);
+
+  py::class_<PythonTtsSession, std::shared_ptr<PythonTtsSession>>(m, "TtsSession")
+      .def("synthesize_custom_voice", &PythonTtsSession::synthesize_custom_voice,
+           py::arg("input_ids"), py::arg("speaker") = "vivian",
+           py::arg("language") = "auto", py::arg("non_streaming_mode") = true,
+           py::arg("max_new_tokens") = 512, py::arg("min_new_tokens") = 2,
+           py::arg("temperature") = 0.9f, py::arg("top_p") = 1.0f, py::arg("top_k") = 50,
+           py::arg("repetition_penalty") = 1.05f, py::arg("subtalker_temperature") = 0.9f,
+           py::arg("subtalker_top_p") = 1.0f, py::arg("subtalker_top_k") = 50,
+           py::arg("seed") = 42, py::arg("frame_callback") = py::none(),
+           "Generate 12Hz multi-codebook audio frames natively on CUDA.")
+      .def("set_graph_enabled", &PythonTtsSession::set_graph_enabled, py::arg("enabled"))
+      .def_property_readonly("graph_enabled", &PythonTtsSession::graph_enabled)
+      .def_property_readonly("capacity", &PythonTtsSession::capacity);
+
+  py::class_<PythonTtsModel, std::shared_ptr<PythonTtsModel>>(m, "TtsModel")
+      .def_static("from_pretrained", &PythonTtsModel::from_pretrained,
+                  py::arg("model_path"), py::arg("max_talker_positions") = 4096,
+                  "Load a Qwen3-TTS 12Hz 0.6B checkpoint directly via native mmap safetensors.")
+      .def("new_session", &PythonTtsModel::new_session,
+           py::arg("max_context_tokens") = 1024, py::arg("graph") = true)
+      .def_property_readonly("speakers", &PythonTtsModel::speakers)
+      .def_property_readonly("languages", &PythonTtsModel::languages)
+      .def_property_readonly("num_codebooks", &PythonTtsModel::num_codebooks)
+      .def_property_readonly("weight_storage_bytes", &PythonTtsModel::weight_storage_bytes);
 }

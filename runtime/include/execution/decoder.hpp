@@ -25,12 +25,14 @@ struct DecoderStep {
 template <typename T>
 struct DecoderBuffers {
   TensorView<T, 2> residual, attention_norm, ffn_norm, final_norm;
-  TensorView<T, 2> q, k, v, attention, projected, gate, up, ffn, logits;
+  TensorView<T, 2> qkv, q, k, v, attention, projected, gate_up, gate, up, ffn, logits;
   TensorView<float, 1> attention_scratch;
 };
 
 // Inclusive lifetimes describe one block. Blocks execute sequentially and
 // reuse this layout; residual remains live across every block and the head.
+// Packed qkv / gate_up buffers share slots with unfused k/v and up slices,
+// avoiding extra arena growth while enabling fused QKV and Gate+Up paths.
 template <typename T>
 WorkspacePlan plan_decoder_workspace(const Qwen3Config& c, size_t rows,
                                      DecoderOutput output = DecoderOutput::Logits) {
@@ -43,16 +45,17 @@ WorkspacePlan plan_decoder_workspace(const Qwen3Config& c, size_t rows,
       throw std::overflow_error("Decoder workspace extent overflow");
     p.add_request(name, rows * width * sizeof(T), first, last);
   };
+  const size_t q_dim = c.n_heads * c.head_dim;
+  const size_t kv_dim = c.n_kv_heads * c.head_dim;
   value("residual", c.hidden_size, 0, 17);
   value("attention_norm", c.hidden_size, 1, 4);
-  value("q", c.n_heads * c.head_dim, 2, 7);
-  value("k", c.n_kv_heads * c.head_dim, 3, 6);
-  value("v", c.n_kv_heads * c.head_dim, 4, 6);
-  value("attention", c.n_heads * c.head_dim, 7, 8);
+  value("qkv", q_dim + 2 * kv_dim, 2, 5);
+  value("q", q_dim, 2, 7);
+  value("attention", q_dim, 7, 8);
   value("projected", c.hidden_size, 8, 9);
   value("ffn_norm", c.hidden_size, 10, 12);
+  value("gate_up", 2 * c.intermediate_size, 11, 14);
   value("gate", c.intermediate_size, 11, 15);
-  value("up", c.intermediate_size, 12, 14);
   value("ffn", c.hidden_size, 15, 16);
   value("final_norm", c.hidden_size, 17, 18);
   if (output == DecoderOutput::Logits) value("logits", c.vocab_size, 18, 19);
@@ -71,17 +74,29 @@ DecoderBuffers<T> resolve_decoder_buffers(const Qwen3Config& c, size_t rows,
   auto take = [&](const char* name, size_t width) -> TensorView<T, 2> {
     return {arena.template ptr_at<T>(plan.at(name).offset), {rows, width}, {width, 1}};
   };
+  const size_t q_dim = c.n_heads * c.head_dim;
+  const size_t kv_dim = c.n_kv_heads * c.head_dim;
+  auto qkv = take("qkv", q_dim + 2 * kv_dim);
+  // Unfused fallback slices k and v cleanly inside qkv (disjoint from q).
+  TensorView<T, 2> k_view{qkv.data, {rows, kv_dim}, {kv_dim, 1}};
+  TensorView<T, 2> v_view{qkv.data + rows * kv_dim, {rows, kv_dim}, {kv_dim, 1}};
+  auto gate_up = take("gate_up", 2 * c.intermediate_size);
+  TensorView<T, 2> up_view{gate_up.data + rows * c.intermediate_size,
+                           {rows, c.intermediate_size},
+                           {c.intermediate_size, 1}};
   return {take("residual", c.hidden_size),
           take("attention_norm", c.hidden_size),
           take("ffn_norm", c.hidden_size),
           take("final_norm", c.hidden_size),
-          take("q", c.n_heads * c.head_dim),
-          take("k", c.n_kv_heads * c.head_dim),
-          take("v", c.n_kv_heads * c.head_dim),
-          take("attention", c.n_heads * c.head_dim),
+          qkv,
+          take("q", q_dim),
+          k_view,
+          v_view,
+          take("attention", q_dim),
           take("projected", c.hidden_size),
+          gate_up,
           take("gate", c.intermediate_size),
-          take("up", c.intermediate_size),
+          up_view,
           take("ffn", c.hidden_size),
           plan.has_allocation("logits") ? take("logits", c.vocab_size) : TensorView<T, 2>{},
           {arena.template ptr_at<float>(plan.at("attention_scratch").offset),
@@ -112,32 +127,50 @@ TensorView<T, 2> execute_decoder(const op::cuda::ExecutionContext& ctx, const Qw
                                  float** graph_branches = nullptr) {
   const auto& c = model.config();
   const size_t rows = b.residual.shape[0];
+  const auto& layers = model.layers();
   auto norm = [&](TensorView<T, 2> out, TensorView<const T, 2> in, TensorView<const T, 1> weight,
                   size_t n, size_t width) {
     op::cuda::rms_norm<T>(ctx, flat(in), flat(weight), flat(out), n, width, c.rms_norm_eps);
   };
-  for (size_t i = 0; i < model.layers().size(); ++i) {
-    const auto& w = model.layers()[i];
-    norm(b.attention_norm, b.residual.as_const(), w.attention_norm, rows, c.hidden_size);
-    execute_linear(ctx, b.attention_norm.as_const(), w.q, b.q);
-    execute_linear(ctx, b.attention_norm.as_const(), w.k, b.k);
-    execute_linear(ctx, b.attention_norm.as_const(), w.v, b.v);
-    if (c.qk_norm) {
-      norm(b.q, b.q.as_const(), w.q_norm, rows * c.n_heads, c.head_dim);
-      norm(b.k, b.k.as_const(), w.k_norm, rows * c.n_kv_heads, c.head_dim);
+  if (layers.empty()) {
+    norm(b.final_norm, b.residual.as_const(), model.output_norm_view(), rows, c.hidden_size);
+    return b.final_norm;
+  }
+
+  // Initial pre-attention RMSNorm for layer 0. Subsequent layers fold residual add
+  // with the next RMSNorm via add_rms_norm.
+  norm(b.attention_norm, b.residual.as_const(), layers[0].attention_norm, rows, c.hidden_size);
+
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const auto& w = layers[i];
+    if (w.qkv) {
+      execute_linear(ctx, b.attention_norm.as_const(), *w.qkv, b.qkv);
+      op::cuda::qk_rope_store_kv<T>(
+          ctx, b.qkv.as_const(), b.q, cache.k_capacity_view(i), cache.v_capacity_view(i),
+          w.q_norm, w.k_norm, model.rope_view(), c.n_heads, c.n_kv_heads, c.head_dim,
+          c.rms_norm_eps, step.position_offset, step.cache_offset, step.device_position,
+          step.device_cache_offset, step.pingpong);
+    } else {
+      execute_linear(ctx, b.attention_norm.as_const(), w.q, b.q);
+      execute_linear(ctx, b.attention_norm.as_const(), w.k, b.k);
+      execute_linear(ctx, b.attention_norm.as_const(), w.v, b.v);
+      if (c.qk_norm) {
+        norm(b.q, b.q.as_const(), w.q_norm, rows * c.n_heads, c.head_dim);
+        norm(b.k, b.k.as_const(), w.k_norm, rows * c.n_kv_heads, c.head_dim);
+      }
+      auto q = b.q.template reshape_contiguous<3>({rows, c.n_heads, c.head_dim});
+      auto k = b.k.template reshape_contiguous<3>({rows, c.n_kv_heads, c.head_dim});
+      op::cuda::rope_precomputed<T>(ctx, q, model.rope_view(), step.position_offset,
+                                   step.device_position, step.pingpong);
+      op::cuda::rope_precomputed<T>(ctx, k, model.rope_view(), step.position_offset,
+                                   step.device_position, step.pingpong);
+      op::cuda::store_kv<T>(ctx, b.k.as_const(), cache.k_capacity_view(i), step.cache_offset,
+                            step.device_cache_offset);
+      op::cuda::store_kv<T>(ctx, b.v.as_const(), cache.v_capacity_view(i), step.cache_offset,
+                            step.device_cache_offset);
     }
+
     auto q = b.q.template reshape_contiguous<3>({rows, c.n_heads, c.head_dim});
-    auto k = b.k.template reshape_contiguous<3>({rows, c.n_kv_heads, c.head_dim});
-    auto v = b.v.template reshape_contiguous<3>({rows, c.n_kv_heads, c.head_dim});
-    // Every execution mode uses the same prepared trigonometric values.
-    op::cuda::rope_precomputed<T>(ctx, q, model.rope_view(), step.position_offset,
-                                 step.device_position, step.pingpong);
-    op::cuda::rope_precomputed<T>(ctx, k, model.rope_view(), step.position_offset,
-                                 step.device_position, step.pingpong);
-    op::cuda::store_kv<T>(ctx, b.k.as_const(), cache.k_capacity_view(i), step.cache_offset,
-                          step.device_cache_offset);
-    op::cuda::store_kv<T>(ctx, b.v.as_const(), cache.v_capacity_view(i), step.cache_offset,
-                          step.device_cache_offset);
     const bool graph = step.mode == DecoderMode::Graph;
     auto ck = (graph ? cache.k_capacity_view(i) : cache.k_view(i))
                   .template reshape_contiguous<3>(
@@ -155,17 +188,34 @@ TensorView<T, 2> execute_decoder(const op::cuda::ExecutionContext& ctx, const Qw
     else
       op::cuda::attention_decode<T>(ctx, q.as_const(), ck.as_const(), cv.as_const(), att,
                                     b.attention_scratch);
+
     execute_linear(ctx, b.attention.as_const(), w.o, b.projected);
-    op::cuda::add<T>(ctx, flat(b.residual.as_const()), flat(b.projected.as_const()),
-                     flat(b.residual));
-    norm(b.ffn_norm, b.residual.as_const(), w.ffn_norm, rows, c.hidden_size);
-    execute_linear(ctx, b.ffn_norm.as_const(), w.gate, b.gate);
-    execute_linear(ctx, b.ffn_norm.as_const(), w.up, b.up);
-    op::cuda::silu_multiply<T>(flat(b.gate.as_const()), flat(b.up.as_const()), flat(b.gate),
-                               ctx.stream);
+    op::cuda::add_rms_norm<T>(ctx, flat(b.residual), flat(b.projected.as_const()),
+                              flat(w.ffn_norm), flat(b.ffn_norm), rows, c.hidden_size,
+                              c.rms_norm_eps);
+
+    if (w.gate_up) {
+      execute_linear(ctx, b.ffn_norm.as_const(), *w.gate_up, b.gate_up);
+      op::cuda::silu_multiply_split<T>(ctx, flat(b.gate_up.as_const()), flat(b.gate), rows,
+                                       c.intermediate_size);
+    } else {
+      TensorView<T, 2> gate_tmp{b.gate_up.data, {rows, c.intermediate_size}, {c.intermediate_size, 1}};
+      execute_linear(ctx, b.ffn_norm.as_const(), w.gate, gate_tmp);
+      execute_linear(ctx, b.ffn_norm.as_const(), w.up, b.up);
+      op::cuda::silu_multiply<T>(flat(gate_tmp.as_const()), flat(b.up.as_const()), flat(b.gate),
+                                 ctx.stream);
+    }
+
     execute_linear(ctx, b.gate.as_const(), w.down, b.ffn);
-    op::cuda::add<T>(ctx, flat(b.residual.as_const()), flat(b.ffn.as_const()), flat(b.residual));
+    if (i + 1 < layers.size()) {
+      op::cuda::add_rms_norm<T>(ctx, flat(b.residual), flat(b.ffn.as_const()),
+                                flat(layers[i + 1].attention_norm), flat(b.attention_norm), rows,
+                                c.hidden_size, c.rms_norm_eps);
+    } else {
+      op::cuda::add_rms_norm<T>(ctx, flat(b.residual), flat(b.ffn.as_const()),
+                                flat(model.output_norm_view()), flat(b.final_norm), rows,
+                                c.hidden_size, c.rms_norm_eps);
+    }
   }
-  norm(b.final_norm, b.residual.as_const(), model.output_norm_view(), rows, c.hidden_size);
   return b.final_norm;
 }

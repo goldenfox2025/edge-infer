@@ -24,12 +24,14 @@ if(NOT TARGET core_cuda)
 endif()
 
 add_library(inference_runtime STATIC
+  src/checkpoint/safetensors_loader.cpp
   src/inference.cpp
   src/thread_pool.cpp
   src/qwen.cpp
   src/qwen3.cpp
   src/speculative_decoder.cpp
   src/speech/qwen_tts_conditioning.cpp
+  src/speech/qwen_tts_engine.cpp
 )
 add_library(EdgeInfer::runtime ALIAS inference_runtime)
 target_include_directories(inference_runtime PUBLIC
@@ -106,4 +108,16 @@ if(BUILD_TESTING)
   target_link_libraries(runtime_callback_test PRIVATE EdgeInfer::runtime)
   add_test(NAME runtime_callback_test COMMAND runtime_callback_test)
   set_tests_properties(runtime_callback_test PROPERTIES LABELS "runtime;cpu" TIMEOUT 15)
+
+  add_executable(safetensors_loader_test tests/safetensors_loader_test.cpp)
+  target_link_libraries(safetensors_loader_test PRIVATE EdgeInfer::runtime)
+  add_test(NAME safetensors_loader_test COMMAND safetensors_loader_test)
+  set_tests_properties(safetensors_loader_test PROPERTIES
+    LABELS "runtime;cuda;gpu;checkpoint" SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+  add_executable(qwen_tts_engine_test tests/qwen_tts_engine_test.cpp)
+  target_link_libraries(qwen_tts_engine_test PRIVATE EdgeInfer::runtime)
+  add_test(NAME qwen_tts_engine_test COMMAND qwen_tts_engine_test)
+  set_tests_properties(qwen_tts_engine_test PROPERTIES
+    LABELS "speech;runtime;cuda;gpu" SKIP_RETURN_CODE 77 TIMEOUT 60)
 endif()

@@ -188,13 +188,28 @@ template <typename T>
 inline Parameters<T> dense(const py::dict& weights, bool qk_norm, size_t n_layers = 0) {
     Parameters<T> result;
     result.reserve(weights.size());
+    py::handle embed_handle;
+    if (weights.contains("model.embed_tokens.weight")) {
+        embed_handle = weights["model.embed_tokens.weight"];
+    }
+    bool defer_tied_head = false;
+    Entry tied_head_entry{};
     for (const auto& item : weights) {
         if (!py::isinstance<py::str>(item.first))
             throw std::invalid_argument("Decoder checkpoint weight names must be strings");
         const auto entry = parse(py::cast<std::string>(item.first), qk_norm, n_layers);
         if (entry.kind == Kind::Packed || entry.kind == Kind::Scale || entry.kind == Kind::Zero)
             throw std::invalid_argument("Packed decoder weights require an AWQ model: " + entry.name);
+        if (entry.name == "lm_head" && entry.kind == Kind::Dense && embed_handle &&
+            item.second.is(embed_handle)) {
+            defer_tied_head = true;
+            tied_head_entry = entry;
+            continue;
+        }
         insert(result, entry, convert<T>(item.second));
+    }
+    if (defer_tied_head) {
+        insert(result, tied_head_entry, result.at("token_embeddings.weight"));
     }
     return result;
 }
@@ -219,6 +234,12 @@ inline weight_processor_utils::ContiguousArray<int32_t> packed_array(py::handle 
 inline AwqParameters awq(const py::dict& weights, bool qk_norm, size_t n_layers = 0) {
     AwqParameters result;
     auto& [dense_weights, packed, scales, zeros] = result;
+    py::handle embed_handle;
+    if (weights.contains("model.embed_tokens.weight")) {
+        embed_handle = weights["model.embed_tokens.weight"];
+    }
+    bool defer_tied_head = false;
+    Entry tied_head_entry{};
     for (const auto& item : weights) {
         if (!py::isinstance<py::str>(item.first))
             throw std::invalid_argument("Decoder checkpoint weight names must be strings");
@@ -233,9 +254,16 @@ inline AwqParameters awq(const py::dict& weights, bool qk_norm, size_t n_layers 
                    Tensor<int32_t>(std::move(values), shape));
         } else if (entry.kind == Kind::Scale) {
             insert(scales, entry, convert<__nv_bfloat16>(item.second));
+        } else if (entry.name == "lm_head" && entry.kind == Kind::Dense && embed_handle &&
+                   item.second.is(embed_handle)) {
+            defer_tied_head = true;
+            tied_head_entry = entry;
         } else {
             insert(dense_weights, entry, convert<__nv_bfloat16>(item.second));
         }
+    }
+    if (defer_tied_head) {
+        insert(dense_weights, tied_head_entry, dense_weights.at("token_embeddings.weight"));
     }
     for (const auto& item : packed) {
         if (!scales.count(item.first) || !zeros.count(item.first))
