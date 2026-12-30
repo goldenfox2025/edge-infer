@@ -75,6 +75,8 @@ __global__ void flash_attn_prefill_kernel_v3(const T* __restrict__ q_global, con
 
 
     for (int q_block_offset = 0; q_block_offset < T_r; q_block_offset += B_r) {
+        const int last_valid_q_local = min(current_prefill_q_length - 1, q_segment_start_idx + q_block_offset + B_r - 1);
+        const int effective_kv_len = min(current_kv_cache_total_len, q_offset_in_kv_timeline + last_valid_q_local + 1);
 
         for (int load_idx = tid; load_idx < B_r; load_idx += blockDim.x) {
             m_stats[load_idx] = -FLT_MAX;
@@ -90,13 +92,6 @@ __global__ void flash_attn_prefill_kernel_v3(const T* __restrict__ q_global, con
             int q_token_idx = q_segment_start_idx + q_block_offset + q_smem_row;
             bool is_valid_q = (q_token_idx < current_prefill_q_length);
             const T* q_global_ptr = q_global + q_token_idx * q_stride + q_head_idx_global * DQKV;
-            // if (is_valid_q) {
-            //     uint32_t q_smem_cp = __cvta_generic_to_shared(q_smem + q_smem_row * DQKV + dim_idx);
-            //     CP_ASYNC_CG(q_smem_cp, q_global_ptr + dim_idx, 16);
-            // } else {
-            //     uint32_t q_smem_cp = __cvta_generic_to_shared(q_smem + q_smem_row * DQKV + dim_idx);
-            //     CP_ASYNC_CG(q_smem_cp, zero_vec, 16);
-            // }
             if (is_valid_q) {
                 *reinterpret_cast<float4*>(&q_smem[q_smem_row * DQKV + dim_idx]) =
                     *reinterpret_cast<const float4*>(&q_global_ptr[dim_idx]);
@@ -105,14 +100,13 @@ __global__ void flash_attn_prefill_kernel_v3(const T* __restrict__ q_global, con
                     *reinterpret_cast<const float4*>(zero_vec);
             }
         }
-        // CP_ASYNC_COMMIT_GROUP();
 
         for (int load_stage = 0; load_stage < STAGE - 1; load_stage++) {
             for (int load_idx = tid * VEC_SIZE; load_idx < B_c * DQKV; load_idx += blockDim.x * VEC_SIZE) {
                 int smem_row = load_idx / DQKV;
                 int dim_idx = load_idx % DQKV;
                 int k_token_idx = load_stage * B_c + smem_row;
-                bool is_valid_kv = (k_token_idx < current_kv_cache_total_len);
+                bool is_valid_kv = (k_token_idx < effective_kv_len);
                 const T* k_global_ptr = k_global + (k_token_idx * num_kv_heads_total + kv_head_idx_global) * DQKV;
                 const T* v_global_ptr = v_global + (k_token_idx * num_kv_heads_total + kv_head_idx_global) * DQKV;
                 if (is_valid_kv) {
@@ -135,7 +129,7 @@ __global__ void flash_attn_prefill_kernel_v3(const T* __restrict__ q_global, con
         }
 
 
-        for (int kv_block_offset_load = (STAGE - 1) * B_c; kv_block_offset_load < current_kv_cache_total_len;
+        for (int kv_block_offset_load = (STAGE - 1) * B_c; kv_block_offset_load < effective_kv_len;
              kv_block_offset_load += B_c) {
             CP_ASYNC_WAIT_GROUP(STAGE - 2);
             __syncthreads();
@@ -148,7 +142,7 @@ __global__ void flash_attn_prefill_kernel_v3(const T* __restrict__ q_global, con
                 int smem_row = load_idx / DQKV;
                 int dim_idx = load_idx % DQKV;
                 int k_token_idx = kv_block_offset_load + smem_row;
-                bool is_valid_kv = (k_token_idx < current_kv_cache_total_len);
+                bool is_valid_kv = (k_token_idx < effective_kv_len);
                 const T* k_global_ptr = k_global + (k_token_idx * num_kv_heads_total + kv_head_idx_global) * DQKV;
                 const T* v_global_ptr = v_global + (k_token_idx * num_kv_heads_total + kv_head_idx_global) * DQKV;
                 if (is_valid_kv) {
@@ -291,7 +285,7 @@ __global__ void flash_attn_prefill_kernel_v3(const T* __restrict__ q_global, con
         }
         CP_ASYNC_WAIT_GROUP(0);
 
-        const int num_kv_blocks = (current_kv_cache_total_len + B_c - 1) / B_c;
+        const int num_kv_blocks = (effective_kv_len + B_c - 1) / B_c;
         const int main_loop_computed_blocks = (num_kv_blocks > STAGE - 1) ? (num_kv_blocks - (STAGE - 1)) : 0;
         for (int i = 0; i < STAGE - 1; ++i) {
             int current_block_idx = main_loop_computed_blocks + i;

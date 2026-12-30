@@ -63,4 +63,17 @@ if(TARGET operators_cuda)
     TIMEOUT 60
   )
 
+  add_executable(operators_cuda_mrope_test operators_cuda_mrope_test.cu)
+  target_link_libraries(operators_cuda_mrope_test PRIVATE EdgeInfer::operators_cuda)
+  set_target_properties(operators_cuda_mrope_test PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON
+  )
+  add_test(NAME operators_cuda_mrope_test COMMAND operators_cuda_mrope_test)
+  set_tests_properties(operators_cuda_mrope_test PROPERTIES
+    LABELS "operators;cuda;gpu"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 60
+  )
+
 endif()

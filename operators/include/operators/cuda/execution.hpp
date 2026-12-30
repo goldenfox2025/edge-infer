@@ -4,6 +4,7 @@
 #include <curand_kernel.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -88,6 +89,19 @@ inline void rms_norm(const ExecutionContext& context, ArrayView<const T> input,
                       std::size_t rows, std::size_t features, float epsilon) {
   rms_norm<T>(input, weight, output, rows, features, epsilon, context.stream);
 }
+template <typename T>
+inline void add_rms_norm(const ExecutionContext& context, ArrayView<T> residual,
+                         ArrayView<const T> delta, ArrayView<const T> weight,
+                         ArrayView<T> output, std::size_t rows,
+                         std::size_t features, float epsilon) {
+  add_rms_norm<T>(residual, delta, weight, output, rows, features, epsilon, context.stream);
+}
+template <typename T>
+inline void silu_multiply_split(const ExecutionContext& context,
+                                ArrayView<const T> gate_up, ArrayView<T> output,
+                                std::size_t rows, std::size_t width) {
+  silu_multiply_split<T>(gate_up, output, rows, width, context.stream);
+}
 
 template <typename T>
 void gather(const ExecutionContext& context, TensorView<const uint32_t, 1> ids,
@@ -101,10 +115,38 @@ void rope_precomputed(const ExecutionContext& context, TensorView<T, 3> input,
                        std::size_t offset = 0,
                        const std::size_t* offsets = nullptr,
                        const int* pingpong = nullptr);
+// 3-axis Multimodal RoPE (interleaved or contiguous) matching Qwen3-TTS / Qwen2-VL.
+// positions has shape [3, rows] on device (temporal, height, width axes).
+// sections sums to head_dim / 2 (e.g. {24, 20, 20} for head_dim=128).
+template <typename T>
+void mrope_precomputed(const ExecutionContext& context, TensorView<T, 3> input,
+                       TensorView<const float, 2> cache,
+                       TensorView<const uint32_t, 2> positions,
+                       std::array<int, 3> sections, bool interleaved = true);
 template <typename T>
 void store_kv(const ExecutionContext& context, TensorView<const T, 2> source,
                TensorView<T, 2> capacity, std::size_t offset,
                const std::size_t* device_offset = nullptr);
+// Fused optional Q/K RMSNorm + precomputed RoPE + KV cache store.
+// Reads packed [rows, (n_heads + 2 * n_kv_heads) * head_dim] QKV projections,
+// writes normalized/rotated Q to contiguous q_out [rows, n_heads * head_dim],
+// and writes normalized/rotated K and V directly into KV cache capacity slots.
+// Preserves exact per-stage BF16 rounding of standalone norm + RoPE + store.
+template <typename T>
+void qk_rope_store_kv(const ExecutionContext& context,
+                      TensorView<const T, 2> qkv,
+                      TensorView<T, 2> q_out,
+                      TensorView<T, 2> k_cache_capacity,
+                      TensorView<T, 2> v_cache_capacity,
+                      TensorView<const T, 1> q_norm_weight,
+                      TensorView<const T, 1> k_norm_weight,
+                      TensorView<const float, 2> rope_cache,
+                      std::size_t n_heads, std::size_t n_kv_heads,
+                      std::size_t head_dim, float rms_norm_eps,
+                      std::size_t position_offset, std::size_t cache_offset,
+                      const std::size_t* device_position = nullptr,
+                      const std::size_t* device_cache_offset = nullptr,
+                      const int* pingpong = nullptr);
 // The optimized BF16 width-128 path requires 5 * query_heads * (128 + 2)
 // FP32 scratch elements. Branch numerators, maxima and denominators retain
 // FP32 precision until the final output is rounded to the operand dtype.
@@ -155,5 +197,31 @@ template <typename T>
 void token_probability(const ExecutionContext& context,
                        TensorView<const T, 2> logits, std::size_t row,
                        uint32_t token, float* probability);
+
+// In-place single-row logits processor for speech/autoregressive decoding:
+// 1. Suppresses tokens in [suppress_begin, suppress_end) except keep_token_id.
+// 2. Optionally suppresses keep_token_id (e.g. min_new_tokens guard).
+// 3. Applies HuggingFace repetition_penalty once per unique token in history.
+template <typename T>
+void apply_logits_policy(const ExecutionContext& context,
+                         TensorView<T, 1> logits,
+                         uint32_t suppress_begin, uint32_t suppress_end,
+                         uint32_t keep_token_id, bool suppress_keep_token,
+                         const uint32_t* device_history,
+                         std::size_t history_len,
+                         float repetition_penalty);
+
+// Single-frame GPU codec embedding sum + optional aligned text addition.
+// tables_dev points to device array of num_codebooks pointers [vocab_g, hidden];
+// codes_dev points to device array of num_codebooks uint32_t token IDs.
+// Accumulates all codebooks in FP32, rounds once to T, then adds optional text_row in T.
+template <typename T>
+void compose_tts_frame_device(const ExecutionContext& context,
+                              const T* const* tables_dev,
+                              const uint32_t* codes_dev,
+                              std::size_t num_codebooks,
+                              const T* aligned_text_row,
+                              T* output_row,
+                              std::size_t hidden_size);
 
 }  // namespace op::cuda

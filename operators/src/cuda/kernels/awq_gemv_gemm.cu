@@ -5,6 +5,7 @@
 #include <mma.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -13,562 +14,365 @@
 #include "ptx_common.h"
 #include "operators/cuda/execution_kernels.cuh"
 
-
 namespace cuda_OP {
 
 constexpr int BITS = 4;
 constexpr int PACK_FACTOR = 32 / BITS;
 constexpr int WARP_SIZE = 32;
-template <typename T, typename S, int BM, int BN, int BK, int WMMA_M, int WMMA_N, int WMMA_K, int WARP_NUM, int K_STAGE,
-          int WARP_TILE_M, int WARP_TILE_N>
-__global__ void awq_gemm_kernel_mma(const T* A,          // Input matrix [M, K]
-                                    const int32_t* qwt,  // Quantized weights [N, K/8] (N-Major)
-                                    const S* scl,        // Scale factors [N, G_padded] (N-Major)
-                                    const int32_t* zos,  // Zero points [N, G/8] (N-Major)
-                                    T* C,                // Output matrix [M, N]
-                                    int M, int N, int K, int group_size, int G_PADDED,
-                                    const T* bias) {
-    // Dequantization constants
-    constexpr int BITS = 4;
-    constexpr int PACK_FACTOR = 32 / BITS;
 
-    const int G = K / group_size;
-    const int K_PACKED = K / PACK_FACTOR;
-    const int G_PACKED = G / PACK_FACTOR;
-
-    int warp_id = threadIdx.x / 32;
-    constexpr int WARP_N_NUM = BN / (WMMA_N * WARP_TILE_N);
-    int warp_n_id = warp_id % WARP_N_NUM;
-    int warp_m_id = warp_id / WARP_N_NUM;
-    int global_m_base = blockIdx.x * BM;
-    int global_n_base = blockIdx.y * BN;
-    constexpr int SA_SIZE = BM * BK;
-    constexpr int SB_SIZE = BN * BK;
-    const int lane_id = threadIdx.x % 32;
-
-    // Shared memory
-    __shared__ T smemA[K_STAGE * BM * BK];
-    __shared__ T smemB[K_STAGE * BN * BK];
-    uint32_t smem_a_base_ptr = __cvta_generic_to_shared(smemA);
-    uint32_t smem_b_base_ptr = __cvta_generic_to_shared(smemB);
-
-    constexpr int vec_size = sizeof(float4) / sizeof(T);
-
-    // Registers for MMA
-    uint32_t RC[WARP_TILE_M][WARP_TILE_N][8];
-
-#pragma unroll
-    for (int i = 0; i < WARP_TILE_M; ++i) {
-#pragma unroll
-        for (int j = 0; j < WARP_TILE_N; ++j) {
-            RC[i][j][0] = 0;
-            RC[i][j][1] = 0;
-            RC[i][j][2] = 0;
-            RC[i][j][3] = 0;
-            RC[i][j][4] = 0;
-            RC[i][j][5] = 0;
-            RC[i][j][6] = 0;
-            RC[i][j][7] = 0;
-        }
-    }
-
-    // Pre-loading loop with swizzle
-    for (int k_load_stage = 0; k_load_stage < (K_STAGE - 1); ++k_load_stage) {
-        // Load A matrix data with swizzle
-        for (int load_idx = threadIdx.x * vec_size; load_idx < BM * BK; load_idx += blockDim.x * vec_size) {
-            int smem_row = load_idx / BK;
-            int smem_col = load_idx % BK;
-            int global_row = global_m_base + smem_row;
-            int global_col = k_load_stage * BK + smem_col;
-
-            if (global_row < M && (global_col + vec_size - 1) < K) {
-                int load_gmem_a_addr = global_row * K + global_col;
-                int swizzled_col = swizzle_permuted_A_j(smem_row, smem_col);
-                int swizzled_idx = smem_row * BK + swizzled_col;
-                uint32_t load_smem_a_ptr = smem_a_base_ptr + (swizzled_idx + k_load_stage * SA_SIZE) * sizeof(T);
-                CP_ASYNC_CG(load_smem_a_ptr, &A[load_gmem_a_addr], 16);
-            }
-        }
-
-
-        constexpr int CHUNK_SIZE = 8;
-        for (int load_idx = threadIdx.x / CHUNK_SIZE; load_idx < BN * BK / CHUNK_SIZE;
-             load_idx += blockDim.x / CHUNK_SIZE) {
-            const int inner_idx = threadIdx.x % CHUNK_SIZE;
-
-            int smem_row = load_idx / (BK / CHUNK_SIZE);
-            int smem_col_base = (load_idx % (BK / CHUNK_SIZE)) * CHUNK_SIZE;
-            int global_row = global_n_base + smem_row;
-            int global_col_base = k_load_stage * BK + smem_col_base;
-
-            int32_t qwt_val = (global_row < N && global_col_base < K)
-                                  ? qwt[global_row * K_PACKED + global_col_base / PACK_FACTOR]
-                                  : 0;
-            int base_group_idx = global_col_base / group_size;
-            S scale_val = (global_row < N && global_col_base < K) ? scl[global_row * G_PADDED + base_group_idx] : S(0);
-            int32_t zeros_val =
-                (global_row < N && global_col_base < K) ? zos[global_row * G_PACKED + base_group_idx / PACK_FACTOR] : 0;
-
-            int swizzled_col_base = swizzle_permuted_B_j(smem_row, smem_col_base);
-            int swizzled_idx_base = smem_row * BK + swizzled_col_base;
-
-
-            int global_col = global_col_base + inner_idx;
-            T dequantized_val = T(0);
-
-            if (global_row < N && global_col < K) {
-                uint32_t w = (qwt_val >> ((global_col % PACK_FACTOR) * BITS)) & 0xF;
-                int current_group = global_col / group_size;
-                S current_scale =
-                    (current_group == base_group_idx) ? scale_val : scl[global_row * G_PADDED + current_group];
-                uint32_t z = (zeros_val >> ((current_group % PACK_FACTOR) * BITS)) & 0xF;
-                dequantized_val =
-                    static_cast<T>((static_cast<float>(w) - static_cast<float>(z)) * static_cast<float>(current_scale));
-            }
-
-
-            int store_idx = swizzled_idx_base + inner_idx + k_load_stage * SB_SIZE;
-            smemB[store_idx] = dequantized_val;
-        }
-
-        CP_ASYNC_COMMIT_GROUP();
-    }
-    CP_ASYNC_WAIT_GROUP(K_STAGE - 2);
-    __syncthreads();
-
-    uint32_t RA[WARP_TILE_M][4];
-    uint32_t RB[WARP_TILE_N][4];
-    for (int k_load_base = (K_STAGE - 1) * BK; k_load_base < K; k_load_base += BK) {
-        const int k_load_stage = k_load_base / BK;
-        int smem_sel = (k_load_stage + 1) % K_STAGE;
-        int smem_sel_next = k_load_stage % K_STAGE;
-
-        // Load A matrix data with swizzle
-        for (int load_idx = threadIdx.x * vec_size; load_idx < BM * BK; load_idx += blockDim.x * vec_size) {
-            int smem_row = load_idx / BK;
-            int smem_col = load_idx % BK;
-            int global_row = global_m_base + smem_row;
-            int global_col = k_load_base + smem_col;
-
-            if (global_row < M && (global_col + vec_size - 1) < K) {
-                int load_gmem_a_addr = global_row * K + global_col;
-                int swizzled_col = swizzle_permuted_A_j(smem_row, smem_col);
-                int swizzled_idx = smem_row * BK + swizzled_col;
-                uint32_t load_smem_a_ptr = smem_a_base_ptr + (swizzled_idx + smem_sel_next * SA_SIZE) * sizeof(T);
-                CP_ASYNC_CG(load_smem_a_ptr, &A[load_gmem_a_addr], 16);
-            }
-        }
-
-        constexpr int CHUNK_SIZE = 8;
-        for (int load_idx = threadIdx.x / CHUNK_SIZE; load_idx < BN * BK / CHUNK_SIZE;
-             load_idx += blockDim.x / CHUNK_SIZE) {
-            const int inner_idx = threadIdx.x % CHUNK_SIZE;
-
-            int smem_row = load_idx / (BK / CHUNK_SIZE);
-            int smem_col_base = (load_idx % (BK / CHUNK_SIZE)) * CHUNK_SIZE;
-            int global_row = global_n_base + smem_row;
-            int global_col_base = k_load_base + smem_col_base;
-
-            int32_t qwt_val = (global_row < N && global_col_base < K)
-                                  ? qwt[global_row * K_PACKED + global_col_base / PACK_FACTOR]
-                                  : 0;
-            int base_group_idx = global_col_base / group_size;
-            S scale_val = (global_row < N && global_col_base < K) ? scl[global_row * G_PADDED + base_group_idx] : S(0);
-            int32_t zeros_val =
-                (global_row < N && global_col_base < K) ? zos[global_row * G_PACKED + base_group_idx / PACK_FACTOR] : 0;
-
-            int swizzled_col_base = swizzle_permuted_B_j(smem_row, smem_col_base);
-            int swizzled_idx_base = smem_row * BK + swizzled_col_base;
-
-
-            int global_col = global_col_base + inner_idx;
-            T dequantized_val = T(0);
-
-            if (global_row < N && global_col < K) {
-                uint32_t w = (qwt_val >> ((global_col % PACK_FACTOR) * BITS)) & 0xF;
-                int current_group = global_col / group_size;
-                S current_scale =
-                    (current_group == base_group_idx) ? scale_val : scl[global_row * G_PADDED + current_group];
-                uint32_t z = (zeros_val >> ((current_group % PACK_FACTOR) * BITS)) & 0xF;
-                dequantized_val =
-                    static_cast<T>((static_cast<float>(w) - static_cast<float>(z)) * static_cast<float>(current_scale));
-            }
-
-
-            int store_idx = swizzled_idx_base + inner_idx + smem_sel_next * SB_SIZE;
-            smemB[store_idx] = dequantized_val;
-        }
-
-        CP_ASYNC_COMMIT_GROUP();
-
-        for (int TILE_K = 0; TILE_K < BK; TILE_K += WMMA_K) {
-            // Read A matrix data from swizzled layout
-            for (int i = 0; i < WARP_TILE_M; ++i) {
-                int warp_smem_a_m = warp_m_id * WMMA_M * WARP_TILE_M + i * WMMA_M;
-                int warp_smem_a_k = TILE_K;
-                int base_row = warp_smem_a_m + (lane_id % 16);
-                int base_col = warp_smem_a_k + (lane_id / 16) * vec_size;
-                int swizzled_col = swizzle_permuted_A_j(base_row, base_col);
-                T* lane_smem_a_ptr = smemA + base_row * BK + swizzled_col + smem_sel * SA_SIZE;
-                uint32_t ptr = __cvta_generic_to_shared(lane_smem_a_ptr);
-                LDMATRIX_X4(RA[i][0], RA[i][1], RA[i][2], RA[i][3], ptr);
-            }
-            // Read B matrix data from swizzled layout
-            for (int i = 0; i < WARP_TILE_N; ++i) {
-                int warp_smem_b_n = warp_n_id * WMMA_N * WARP_TILE_N + i * WMMA_N;
-                int warp_smem_b_k = TILE_K;
-                int base_row1 = warp_smem_b_n + (lane_id % 8);
-                int base_col1 = warp_smem_b_k + (lane_id / 8) * vec_size;
-                int swizzled_col1 = swizzle_permuted_B_j(base_row1, base_col1);
-                T* lane_smem_b_ptr1 = smemB + base_row1 * BK + swizzled_col1 + smem_sel * SB_SIZE;
-                uint32_t ptr1 = __cvta_generic_to_shared(lane_smem_b_ptr1);
-                LDMATRIX_X2(RB[i][0], RB[i][1], ptr1);
-                int base_row2 = warp_smem_b_n + 8 + (lane_id % 8);
-                int base_col2 = warp_smem_b_k + (lane_id / 8) * vec_size;
-                int swizzled_col2 = swizzle_permuted_B_j(base_row2, base_col2);
-                T* lane_smem_b_ptr2 = smemB + base_row2 * BK + swizzled_col2 + smem_sel * SB_SIZE;
-                uint32_t ptr2 = __cvta_generic_to_shared(lane_smem_b_ptr2);
-                LDMATRIX_X2(RB[i][2], RB[i][3], ptr2);
-            }
-            for (int i = 0; i < WARP_TILE_M; ++i) {
-                for (int j = 0; j < WARP_TILE_N; ++j) {
-                    MMA161616_BF16(RC[i][j][0], RC[i][j][1], RC[i][j][2], RC[i][j][3], RC[i][j][4], RC[i][j][5],
-                                   RC[i][j][6], RC[i][j][7], RA[i][0], RA[i][1], RA[i][2], RA[i][3], RB[j][0], RB[j][1],
-                                   RB[j][2], RB[j][3], RC[i][j][0], RC[i][j][1], RC[i][j][2], RC[i][j][3], RC[i][j][4],
-                                   RC[i][j][5], RC[i][j][6], RC[i][j][7]);
-                }
-            }
-        }
-        CP_ASYNC_WAIT_GROUP(K_STAGE - 2);
-        __syncthreads();
-    }
-
-    if ((K_STAGE - 2) > 0) {
-        CP_ASYNC_WAIT_GROUP(0);
-        __syncthreads();
-    }
-
-    // Compute remaining stages
-    for (int k_load = 0; k_load < K_STAGE - 1; ++k_load) {
-        const int stage_sel = ((K / BK - (K_STAGE - 1) + k_load) % K_STAGE);
-        for (int TILE_K = 0; TILE_K < BK; TILE_K += WMMA_K) {
-            for (int i = 0; i < WARP_TILE_M; ++i) {
-                int warp_smem_a_m = warp_m_id * WMMA_M * WARP_TILE_M + i * WMMA_M;
-                int warp_smem_a_k = TILE_K;
-                int base_row = warp_smem_a_m + (lane_id % 16);
-                int base_col = warp_smem_a_k + (lane_id / 16) * vec_size;
-                int swizzled_col = swizzle_permuted_A_j(base_row, base_col);
-                T* lane_smem_a_ptr = smemA + base_row * BK + swizzled_col + stage_sel * SA_SIZE;
-                uint32_t ptr = __cvta_generic_to_shared(lane_smem_a_ptr);
-                LDMATRIX_X4(RA[i][0], RA[i][1], RA[i][2], RA[i][3], ptr);
-            }
-            for (int i = 0; i < WARP_TILE_N; ++i) {
-                int warp_smem_b_n = warp_n_id * WMMA_N * WARP_TILE_N + i * WMMA_N;
-                int warp_smem_b_k = TILE_K;
-                int base_row1 = warp_smem_b_n + (lane_id % 8);
-                int base_col1 = warp_smem_b_k + (lane_id / 8) * vec_size;
-                int swizzled_col1 = swizzle_permuted_B_j(base_row1, base_col1);
-                T* lane_smem_b_ptr1 = smemB + base_row1 * BK + swizzled_col1 + stage_sel * SB_SIZE;
-                uint32_t ptr1 = __cvta_generic_to_shared(lane_smem_b_ptr1);
-                LDMATRIX_X2(RB[i][0], RB[i][1], ptr1);
-                int base_row2 = warp_smem_b_n + 8 + (lane_id % 8);
-                int base_col2 = warp_smem_b_k + (lane_id / 8) * vec_size;
-                int swizzled_col2 = swizzle_permuted_B_j(base_row2, base_col2);
-                T* lane_smem_b_ptr2 = smemB + base_row2 * BK + swizzled_col2 + stage_sel * SB_SIZE;
-                uint32_t ptr2 = __cvta_generic_to_shared(lane_smem_b_ptr2);
-                LDMATRIX_X2(RB[i][2], RB[i][3], ptr2);
-            }
-            for (int i = 0; i < WARP_TILE_M; ++i) {
-                for (int j = 0; j < WARP_TILE_N; ++j) {
-                    MMA161616_BF16(RC[i][j][0], RC[i][j][1], RC[i][j][2], RC[i][j][3], RC[i][j][4], RC[i][j][5],
-                                   RC[i][j][6], RC[i][j][7], RA[i][0], RA[i][1], RA[i][2], RA[i][3], RB[j][0], RB[j][1],
-                                   RB[j][2], RB[j][3], RC[i][j][0], RC[i][j][1], RC[i][j][2], RC[i][j][3], RC[i][j][4],
-                                   RC[i][j][5], RC[i][j][6], RC[i][j][7]);
-                }
-            }
-        }
-    }
-
-    // Store results
-#pragma unroll
-    for (int i = 0; i < WARP_TILE_M; ++i) {
-#pragma unroll
-        for (int j = 0; j < WARP_TILE_N; ++j) {
-            const int tile_m0 = global_m_base + (warp_m_id * WMMA_M * WARP_TILE_M) + i * WMMA_M;
-            const int tile_n0 = global_n_base + (warp_n_id * WMMA_N * WARP_TILE_N) + j * WMMA_N;
-
-            int group = lane_id >> 2;
-            int tid4 = lane_id & 3;
-            int row0 = group;
-            int row1 = group + 8;
-            int col0 = 2 * tid4;
-            int col1 = 2 * tid4 + 1;
-            int col2 = 2 * tid4 + 8;
-            int col3 = 2 * tid4 + 9;
-
-            float v0 = __uint_as_float(RC[i][j][0]);
-            float v1 = __uint_as_float(RC[i][j][1]);
-            float v2 = __uint_as_float(RC[i][j][2]);
-            float v3 = __uint_as_float(RC[i][j][3]);
-            float v4 = __uint_as_float(RC[i][j][4]);
-            float v5 = __uint_as_float(RC[i][j][5]);
-            float v6 = __uint_as_float(RC[i][j][6]);
-            float v7 = __uint_as_float(RC[i][j][7]);
-
-            // Add bias to FP32 accumulators before the single output rounding.
-            // Partial output tiles must not read bias past the live columns.
-            if (bias) {
-                const float b0 = tile_n0 + col0 < N ? static_cast<float>(bias[tile_n0 + col0]) : 0.0f;
-                const float b1 = tile_n0 + col1 < N ? static_cast<float>(bias[tile_n0 + col1]) : 0.0f;
-                const float b2 = tile_n0 + col2 < N ? static_cast<float>(bias[tile_n0 + col2]) : 0.0f;
-                const float b3 = tile_n0 + col3 < N ? static_cast<float>(bias[tile_n0 + col3]) : 0.0f;
-                v0 += b0; v2 += b0;
-                v1 += b1; v3 += b1;
-                v4 += b2; v6 += b2;
-                v5 += b3; v7 += b3;
-            }
-
-            if ((tile_m0 + row0) < M && (tile_n0 + col0) < N)
-                C[(tile_m0 + row0) * N + (tile_n0 + col0)] = static_cast<T>(v0);
-            if ((tile_m0 + row0) < M && (tile_n0 + col1) < N)
-                C[(tile_m0 + row0) * N + (tile_n0 + col1)] = static_cast<T>(v1);
-            if ((tile_m0 + row1) < M && (tile_n0 + col0) < N)
-                C[(tile_m0 + row1) * N + (tile_n0 + col0)] = static_cast<T>(v2);
-            if ((tile_m0 + row1) < M && (tile_n0 + col1) < N)
-                C[(tile_m0 + row1) * N + (tile_n0 + col1)] = static_cast<T>(v3);
-            if ((tile_m0 + row0) < M && (tile_n0 + col2) < N)
-                C[(tile_m0 + row0) * N + (tile_n0 + col2)] = static_cast<T>(v4);
-            if ((tile_m0 + row0) < M && (tile_n0 + col3) < N)
-                C[(tile_m0 + row0) * N + (tile_n0 + col3)] = static_cast<T>(v5);
-            if ((tile_m0 + row1) < M && (tile_n0 + col2) < N)
-                C[(tile_m0 + row1) * N + (tile_n0 + col2)] = static_cast<T>(v6);
-            if ((tile_m0 + row1) < M && (tile_n0 + col3) < N)
-                C[(tile_m0 + row1) * N + (tile_n0 + col3)] = static_cast<T>(v7);
-        }
-    }
+// Bank-conflict-free swizzle for 32-BF16 (64-byte) shared-memory rows:
+// Maps 8 rows x 8-BF16 chunks cleanly across all 32 shared memory banks.
+static __device__ __forceinline__ int swizzle_32_col(int row, int col) {
+  return (((col >> 3) ^ ((row >> 1) & 3)) << 3);
 }
 
-template <typename T,
-          typename S,
-          int BLOCK_N_GEMV>
-__global__ void matmul_awq_gemv_kernel_M_1(const T* __restrict__ inp,
-                                           const int32_t* __restrict__ qwt,
-                                           const S* __restrict__ scl,        // Scales [N, G_padded]
-                                           const int32_t* __restrict__ zos,  // Zeros [N, G/8]
-                                           T* __restrict__ out,
-                                           int K, int N, int group_size,
-                                           int G_PADDED,
-                                           const T* __restrict__ bias) {
+// High-throughput BF16 AWQ MMA GEMM for prefill (M > 1).
+// Tile: BM=32, BN=64, BK=32, 8 warps (2 in M x 4 in N) = 256 threads.
+// Each thread unpacks 1 unique int32_t (8 INT4 weights) per K-stage and writes
+// one 128-bit float4 store into swizzled smemB, eliminating 8x redundant global reads.
+template <bool UniformGroup8>
+__global__ __launch_bounds__(256, 2)
+void awq_gemm_bf16_mma_bk32_kernel(
+    const __nv_bfloat16* __restrict__ A,   // [M, K]
+    const int32_t* __restrict__ qwt,       // [N, K/8] (N-major)
+    const __nv_bfloat16* __restrict__ scl, // [N, G_padded] (N-major)
+    const int32_t* __restrict__ zos,       // [N, G/8] (N-major)
+    __nv_bfloat16* __restrict__ C,         // [M, N]
+    int M, int N, int K, int group_size, int G_PADDED,
+    const __nv_bfloat16* __restrict__ bias) {
+  constexpr int BM = 32;
+  constexpr int BN = 64;
+  constexpr int BK = 32;
+  constexpr int K_STAGE = 2;
+  constexpr int SA_SIZE = BM * BK;
+  constexpr int SB_SIZE = BN * BK;
+  constexpr int VEC_SIZE = 8;  // 16 bytes / sizeof(bf16)
 
-    static_assert(BLOCK_N_GEMV % WARP_SIZE == 0, "BLOCK_N_GEMV must be a multiple of WARP_SIZE");
-    const int G = K / group_size;
-    const int K_PACKED = (K + PACK_FACTOR - 1) / PACK_FACTOR;
-    const int G_PACKED = (G + PACK_FACTOR - 1) / PACK_FACTOR;
+  const int G = K / group_size;
+  const int K_PACKED = K >> 3;
+  const int G_PACKED = (G + 7) >> 3;
 
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int warp_m_id = warp_id >> 2;  // 0..1
+  const int warp_n_id = warp_id & 3;   // 0..3
+  const int global_m_base = blockIdx.x * BM;
+  const int global_n_base = blockIdx.y * BN;
 
-    const int warps_per_block = BLOCK_N_GEMV / WARP_SIZE;
-    const int warp_id = threadIdx.x / WARP_SIZE;
-    const int lane = threadIdx.x % WARP_SIZE;
-    const int n = blockIdx.x * warps_per_block + warp_id;
+  __shared__ __align__(16) __nv_bfloat16 smemA[K_STAGE * SA_SIZE];
+  __shared__ __align__(16) __nv_bfloat16 smemB[K_STAGE * SB_SIZE];
+  const uint32_t smem_a_base = __cvta_generic_to_shared(smemA);
 
-    if (n >= N)
-        return;
+  uint32_t RC[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-
-    extern __shared__ char sh_mem_raw[];
-    T* sh_inp = reinterpret_cast<T*>(sh_mem_raw);  // sh_inp [K]
-    S* sh_scl = reinterpret_cast<S*>(&sh_inp[K]);  // sh_scl [warps_per_block][G_PADDED]
-    int32_t* sh_zos =
-        reinterpret_cast<int32_t*>(&sh_scl[warps_per_block * G_PADDED]);  // sh_zos [warps_per_block][G_PACKED]
-
-
-    for (int k_idx = threadIdx.x; k_idx < K; k_idx += BLOCK_N_GEMV) {
-        sh_inp[k_idx] = inp[k_idx];
+  // Helper lambdas to load one BK=32 stage of A (128 float4 loads across 256 threads)
+  // and one BK=32 stage of B (256 unique int32 chunks = exactly 1 per thread!).
+  auto load_stage = [&](int k_base, int stage) {
+    // Load A: 32 rows * (32/8 = 4) float4 chunks = 128 chunks (first 128 threads).
+    if (tid < 128) {
+      const int smem_row = tid >> 2;
+      const int smem_col = (tid & 3) << 3;
+      const int grow = global_m_base + smem_row;
+      const int gcol = k_base + smem_col;
+      const int sw_col = swizzle_32_col(smem_row, smem_col);
+      const uint32_t dst_ptr = smem_a_base + (stage * SA_SIZE + smem_row * BK + sw_col) * sizeof(__nv_bfloat16);
+      if (grow < M && gcol + 7 < K) {
+        CP_ASYNC_CG(dst_ptr, &A[static_cast<std::size_t>(grow) * K + gcol], 16);
+      } else {
+        float4 zero_v{0.0f, 0.0f, 0.0f, 0.0f};
+        *reinterpret_cast<float4*>(smemA + stage * SA_SIZE + smem_row * BK + sw_col) = zero_v;
+      }
     }
 
-    for (int g = lane; g < G; g += WARP_SIZE) {
+    // Load & dequantize B: 64 rows * (32/8 = 4) int32 chunks = 256 chunks (1 per thread!).
+    const int smem_row = tid >> 2;
+    const int smem_col = (tid & 3) << 3;
+    const int grow = global_n_base + smem_row;
+    const int gcol = k_base + smem_col;
+    float4 deq_vec;
+    __nv_bfloat16* vals = reinterpret_cast<__nv_bfloat16*>(&deq_vec);
 
-        sh_scl[warp_id * G_PADDED + g] = scl[n * G_PADDED + g];
-    }
-
-    for (int packed_g = lane; packed_g < G_PACKED; packed_g += WARP_SIZE) {
-        sh_zos[warp_id * G_PACKED + packed_g] = zos[n * G_PACKED + packed_g];
-    }
-    __syncthreads();
-
-
-    float acc = 0.0f;
-    for (int k = lane; k < K; k += WARP_SIZE) {
-        float iv = static_cast<float>(sh_inp[k]);
-
-        int g = k / group_size;
-
-        S current_s = sh_scl[warp_id * G_PADDED + g];
-
-        int packed_g = g / PACK_FACTOR;
-        int32_t packed_z_val = sh_zos[warp_id * G_PACKED + packed_g];
-        int inner_g = g % PACK_FACTOR;
-        int shift_z = inner_g * BITS;
-        uint32_t z = (packed_z_val >> shift_z) & ((1 << BITS) - 1);
-
-
-        int packed_k = k / PACK_FACTOR;
-        int32_t packed_w_val = qwt[n * K_PACKED + packed_k];
-        int inner_k = k % PACK_FACTOR;
-        int shift_w = inner_k * BITS;
-        uint32_t w = (packed_w_val >> shift_w) & ((1 << BITS) - 1);
-
-        float scale_val = static_cast<float>(current_s);
-        acc = __fmaf_rn(iv, (static_cast<float>(w) - static_cast<float>(z)) * scale_val, acc);
-    }
-
-
+    if (grow < N && gcol < K) {
+      const uint32_t qval = static_cast<uint32_t>(__ldg(&qwt[static_cast<std::size_t>(grow) * K_PACKED + (gcol >> 3)]));
+      if constexpr (UniformGroup8) {
+        const int g = gcol / group_size;
+        const float s = __bfloat162float(__ldg(&scl[static_cast<std::size_t>(grow) * G_PADDED + g]));
+        const uint32_t zpack = static_cast<uint32_t>(__ldg(&zos[static_cast<std::size_t>(grow) * G_PACKED + (g >> 3)]));
+        const int z = static_cast<int>((zpack >> ((g & 7) << 2)) & 0xfU);
 #pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-        acc += __shfl_down_sync(0xFFFFFFFF, acc, offset);
-    }
-
-
-    if (lane == 0) {
-        if (bias) {
-            acc += static_cast<float>(bias[n]);
+        for (int i = 0; i < 8; ++i) {
+          const int w = static_cast<int>((qval >> (i << 2)) & 0xfU);
+          vals[i] = __float2bfloat16_rn(static_cast<float>(w - z) * s);
         }
-        out[n] = static_cast<T>(acc);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int c = gcol + i;
+          if (c < K) {
+            const int g = c / group_size;
+            const float s = __bfloat162float(__ldg(&scl[static_cast<std::size_t>(grow) * G_PADDED + g]));
+            const uint32_t zpack = static_cast<uint32_t>(__ldg(&zos[static_cast<std::size_t>(grow) * G_PACKED + (g >> 3)]));
+            const int z = static_cast<int>((zpack >> ((g & 7) << 2)) & 0xfU);
+            const int w = static_cast<int>((qval >> (i << 2)) & 0xfU);
+            vals[i] = __float2bfloat16_rn(static_cast<float>(w - z) * s);
+          } else {
+            vals[i] = __float2bfloat16_rn(0.0f);
+          }
+        }
+      }
+    } else {
+      deq_vec = {0.0f, 0.0f, 0.0f, 0.0f};
     }
+
+    const int sw_col = swizzle_32_col(smem_row, smem_col);
+    *reinterpret_cast<float4*>(smemB + stage * SB_SIZE + smem_row * BK + sw_col) = deq_vec;
+    CP_ASYNC_COMMIT_GROUP();
+  };
+
+  auto compute_stage = [&](int stage) {
+    uint32_t RA[4], RB[4];
+#pragma unroll
+    for (int tile_k = 0; tile_k < BK; tile_k += 16) {
+      // Load A fragment (16x16) via ldmatrix.x4
+      const int a_row = warp_m_id * 16 + (lane_id & 15);
+      const int a_col = tile_k + ((lane_id >> 4) * VEC_SIZE);
+      const int a_sw = swizzle_32_col(a_row, a_col);
+      const uint32_t a_ptr = __cvta_generic_to_shared(smemA + stage * SA_SIZE + a_row * BK + a_sw);
+      LDMATRIX_X4(RA[0], RA[1], RA[2], RA[3], a_ptr);
+
+      // Load B fragment (16x16) via two ldmatrix.x2
+      const int b_col = tile_k + ((lane_id >> 3) & 1) * VEC_SIZE;
+      const int b_row1 = warp_n_id * 16 + (lane_id & 7);
+      const int b_sw1 = swizzle_32_col(b_row1, b_col);
+      const uint32_t b_ptr1 = static_cast<uint32_t>(
+          __cvta_generic_to_shared(smemB + stage * SB_SIZE + b_row1 * BK + b_sw1));
+      LDMATRIX_X2(RB[0], RB[1], b_ptr1);
+
+      const int b_row2 = warp_n_id * 16 + 8 + (lane_id & 7);
+      const int b_sw2 = swizzle_32_col(b_row2, b_col);
+      const uint32_t b_ptr2 = static_cast<uint32_t>(
+          __cvta_generic_to_shared(smemB + stage * SB_SIZE + b_row2 * BK + b_sw2));
+      LDMATRIX_X2(RB[2], RB[3], b_ptr2);
+
+      MMA161616_BF16(RC[0], RC[1], RC[2], RC[3], RC[4], RC[5], RC[6], RC[7],
+                     RA[0], RA[1], RA[2], RA[3], RB[0], RB[1], RB[2], RB[3],
+                     RC[0], RC[1], RC[2], RC[3], RC[4], RC[5], RC[6], RC[7]);
+    }
+  };
+
+  // Preload stage 0
+  load_stage(0, 0);
+  const int num_k_stages = K / BK;
+  for (int ks = 1; ks < num_k_stages; ++ks) {
+    const int cur_stage = (ks - 1) & 1;
+    const int next_stage = ks & 1;
+    CP_ASYNC_WAIT_GROUP(0);
+    __syncthreads();
+    load_stage(ks * BK, next_stage);
+    compute_stage(cur_stage);
+  }
+  CP_ASYNC_WAIT_GROUP(0);
+  __syncthreads();
+  compute_stage((num_k_stages - 1) & 1);
+
+  // Epilogue: store 16x16 accumulator tile per warp
+  const int tile_m0 = global_m_base + warp_m_id * 16;
+  const int tile_n0 = global_n_base + warp_n_id * 16;
+  const int group = lane_id >> 2;
+  const int tid4 = lane_id & 3;
+  const int row0 = group;
+  const int row1 = group + 8;
+  const int col0 = 2 * tid4;
+  const int col1 = 2 * tid4 + 1;
+  const int col2 = 2 * tid4 + 8;
+  const int col3 = 2 * tid4 + 9;
+
+  float v0 = __uint_as_float(RC[0]);
+  float v1 = __uint_as_float(RC[1]);
+  float v2 = __uint_as_float(RC[2]);
+  float v3 = __uint_as_float(RC[3]);
+  float v4 = __uint_as_float(RC[4]);
+  float v5 = __uint_as_float(RC[5]);
+  float v6 = __uint_as_float(RC[6]);
+  float v7 = __uint_as_float(RC[7]);
+
+  if (bias) {
+    const float b0 = (tile_n0 + col0 < N) ? __bfloat162float(bias[tile_n0 + col0]) : 0.0f;
+    const float b1 = (tile_n0 + col1 < N) ? __bfloat162float(bias[tile_n0 + col1]) : 0.0f;
+    const float b2 = (tile_n0 + col2 < N) ? __bfloat162float(bias[tile_n0 + col2]) : 0.0f;
+    const float b3 = (tile_n0 + col3 < N) ? __bfloat162float(bias[tile_n0 + col3]) : 0.0f;
+    v0 += b0; v2 += b0;
+    v1 += b1; v3 += b1;
+    v4 += b2; v6 += b2;
+    v5 += b3; v7 += b3;
+  }
+
+  if (tile_m0 + row0 < M) {
+    if (tile_n0 + col0 < N) C[static_cast<std::size_t>(tile_m0 + row0) * N + tile_n0 + col0] = __float2bfloat16_rn(v0);
+    if (tile_n0 + col1 < N) C[static_cast<std::size_t>(tile_m0 + row0) * N + tile_n0 + col1] = __float2bfloat16_rn(v1);
+    if (tile_n0 + col2 < N) C[static_cast<std::size_t>(tile_m0 + row0) * N + tile_n0 + col2] = __float2bfloat16_rn(v4);
+    if (tile_n0 + col3 < N) C[static_cast<std::size_t>(tile_m0 + row0) * N + tile_n0 + col3] = __float2bfloat16_rn(v5);
+  }
+  if (tile_m0 + row1 < M) {
+    if (tile_n0 + col0 < N) C[static_cast<std::size_t>(tile_m0 + row1) * N + tile_n0 + col0] = __float2bfloat16_rn(v2);
+    if (tile_n0 + col1 < N) C[static_cast<std::size_t>(tile_m0 + row1) * N + tile_n0 + col1] = __float2bfloat16_rn(v3);
+    if (tile_n0 + col2 < N) C[static_cast<std::size_t>(tile_m0 + row1) * N + tile_n0 + col2] = __float2bfloat16_rn(v6);
+    if (tile_n0 + col3 < N) C[static_cast<std::size_t>(tile_m0 + row1) * N + tile_n0 + col3] = __float2bfloat16_rn(v7);
+  }
 }
-template <int BLOCK_N_GEMV, typename ScaleType = float>
-__global__ void matmul_awq_gemv_bf16_vectorized_kernel(
+
+// High-bandwidth vectorized BF16 AWQ GEMV for M=1 decode.
+// 4 warps/block (128 threads -> 4 output rows/block) increases grid wave count
+// on RTX 4070 (46 SMs) and keeps scales/zeros purely in registers (zero smem waste).
+// Uses 64-bit uint2 qweight loads (16 INT4 weights/lane = 512/warp/iter) and
+// 128-bit float4 shared-memory activation reads.
+template <int WARPS_PER_BLOCK>
+__global__ __launch_bounds__(WARPS_PER_BLOCK * 32, 4)
+void matmul_awq_gemv_bf16_v2_kernel(
     const __nv_bfloat16* __restrict__ inp,
     const int32_t* __restrict__ qwt,
-    const ScaleType* __restrict__ scl,      // Scales [N, G_padded] (ScaleType)
-    const int32_t* __restrict__ zos,        // Zeros [N, G/8]
+    const __nv_bfloat16* __restrict__ scl,
+    const int32_t* __restrict__ zos,
     __nv_bfloat16* __restrict__ out,
-    int K, int N, int group_size,
-    int G_PADDED,
-    const __nv_bfloat16* __restrict__ bias)
-{
+    int K, int N, int group_size, int G_PADDED,
+    const __nv_bfloat16* __restrict__ bias) {
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int n = blockIdx.x * WARPS_PER_BLOCK + warp_id;
 
-    static_assert(BLOCK_N_GEMV % WARP_SIZE == 0, "BLOCK_N_GEMV must be a multiple of WARP_SIZE");
-    const int G = K / group_size;
-    const int K_PACKED = (K + PACK_FACTOR - 1) / PACK_FACTOR;
-    const int G_PACKED = (G + PACK_FACTOR - 1) / PACK_FACTOR;
-    constexpr int K_PER_THREAD = 8;
-    constexpr int K_PER_WARP = WARP_SIZE * K_PER_THREAD;
+  extern __shared__ __align__(16) __nv_bfloat16 sh_inp[];
+  const int vec_k = K >> 3;
+  const float4* inp_v = reinterpret_cast<const float4*>(inp);
+  float4* sh_v = reinterpret_cast<float4*>(sh_inp);
+  for (int i = tid; i < vec_k; i += WARPS_PER_BLOCK * 32) {
+    sh_v[i] = inp_v[i];
+  }
+  __syncthreads();
 
+  if (n >= N) return;
 
-    const int warps_per_block = BLOCK_N_GEMV / WARP_SIZE;
-    const int warp_id = threadIdx.x / WARP_SIZE;
-    const int lane = threadIdx.x % WARP_SIZE;
-    const int n = blockIdx.x * warps_per_block + warp_id;
+  const int G = K / group_size;
+  const int K_PACKED = K >> 3;
+  const int G_PACKED = (G + 7) >> 3;
+  const int32_t* qwt_row = qwt + static_cast<std::size_t>(n) * K_PACKED;
+  const __nv_bfloat16* scl_row = scl + static_cast<std::size_t>(n) * G_PADDED;
+  const int32_t* zos_row = zos + static_cast<std::size_t>(n) * G_PACKED;
 
-    if (n >= N)
-        return;
+  float acc = 0.0f;
 
+  // Fast path: K_PACKED % 64 == 0 (K % 512 == 0) and group_size % 16 == 0
+  // -> 64-bit uint2 coalesced qweight loads (16 weights per lane per step).
+  if ((K_PACKED & 63) == 0 && (group_size & 15) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(qwt_row) & 7U) == 0) {
+    const uint2* qwt_u2 = reinterpret_cast<const uint2*>(qwt_row);
+    const int k_u2_total = K_PACKED >> 1;
+    for (int u2_idx = lane; u2_idx < k_u2_total; u2_idx += 32) {
+      const uint2 qp = __ldg(&qwt_u2[u2_idx]);
+      const int k0 = u2_idx << 4;
+      const int g = k0 / group_size;
+      const float s = __bfloat162float(__ldg(&scl_row[g]));
+      const uint32_t zpack = static_cast<uint32_t>(__ldg(&zos_row[g >> 3]));
+      const float z = static_cast<float>((zpack >> ((g & 7) << 2)) & 0xfU);
+      const float neg_zs = -z * s;
 
-    extern __shared__ char sh_mem_raw[];
-    __nv_bfloat16* sh_inp = reinterpret_cast<__nv_bfloat16*>(sh_mem_raw);
-    ScaleType* sh_scl = reinterpret_cast<ScaleType*>(&sh_inp[K]);
-    int32_t* sh_zos = reinterpret_cast<int32_t*>(&sh_scl[warps_per_block * G_PADDED]);
-    constexpr int vec_unit = 16 / sizeof(__nv_bfloat16);
+      const float4 a0 = sh_v[u2_idx << 1];
+      const float4 a1 = sh_v[(u2_idx << 1) + 1];
+      const __nv_bfloat16* x0 = reinterpret_cast<const __nv_bfloat16*>(&a0);
+      const __nv_bfloat16* x1 = reinterpret_cast<const __nv_bfloat16*>(&a1);
 
-
-    for (int k_idx = threadIdx.x; k_idx < K / vec_unit; k_idx += BLOCK_N_GEMV) {
-        reinterpret_cast<float4*>(sh_inp)[k_idx] = reinterpret_cast<const float4*>(inp)[k_idx];
+      uint32_t q0 = qp.x;
+      uint32_t q1 = qp.y;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float w0 = static_cast<float>(q0 & 0xfU);
+        acc = __fmaf_rn(__bfloat162float(x0[i]), __fmaf_rn(w0, s, neg_zs), acc);
+        q0 >>= 4;
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float w1 = static_cast<float>(q1 & 0xfU);
+        acc = __fmaf_rn(__bfloat162float(x1[i]), __fmaf_rn(w1, s, neg_zs), acc);
+        q1 >>= 4;
+      }
     }
+  } else {
+    // General path for any K % 8 == 0 and group_size % 8 == 0.
+    for (int p_idx = lane; p_idx < K_PACKED; p_idx += 32) {
+      uint32_t q0 = static_cast<uint32_t>(__ldg(&qwt_row[p_idx]));
+      const int k0 = p_idx << 3;
+      const int g = k0 / group_size;
+      const float s = __bfloat162float(__ldg(&scl_row[g]));
+      const uint32_t zpack = static_cast<uint32_t>(__ldg(&zos_row[g >> 3]));
+      const float z = static_cast<float>((zpack >> ((g & 7) << 2)) & 0xfU);
+      const float neg_zs = -z * s;
 
-    for (int g = lane; g < G; g += WARP_SIZE) {
-        sh_scl[warp_id * G_PADDED + g] = scl[n * G_PADDED + g];
+      const float4 a0 = sh_v[p_idx];
+      const __nv_bfloat16* x0 = reinterpret_cast<const __nv_bfloat16*>(&a0);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float w0 = static_cast<float>(q0 & 0xfU);
+        acc = __fmaf_rn(__bfloat162float(x0[i]), __fmaf_rn(w0, s, neg_zs), acc);
+        q0 >>= 4;
+      }
     }
-
-    for (int packed_g = lane; packed_g < G_PACKED; packed_g += WARP_SIZE) {
-        sh_zos[warp_id * G_PACKED + packed_g] = zos[n * G_PACKED + packed_g];
-    }
-    __syncthreads();
-
-
-    float acc = 0.0f;
-
-
-    for (int k_block_start = 0; k_block_start < K; k_block_start += K_PER_WARP) {
-
-        int k_thread_start = k_block_start + lane * K_PER_THREAD;
-
-
-        int packed_k_idx = k_thread_start / PACK_FACTOR;
-        int32_t packed_w_val = 0;
-
-        if (k_thread_start < K && packed_k_idx < K_PACKED) {
-            packed_w_val = qwt[n * K_PACKED + packed_k_idx];
-        }
-
-
-        int g = k_thread_start / group_size;
-        float current_s = 0.0f;
-        uint32_t z_vals[K_PER_THREAD];
-
-
-        if (k_thread_start < K && g < G) {
-            current_s = sh_scl[warp_id * G_PADDED + g];
-            int packed_g = g / PACK_FACTOR;
-            int32_t packed_z_val = sh_zos[warp_id * G_PACKED + packed_g];
-
-
-            int inner_g = g % PACK_FACTOR;
-            int shift_z = inner_g * BITS;
-            uint32_t z = (packed_z_val >> shift_z) & ((1 << BITS) - 1);
-
+  }
 
 #pragma unroll
-            for (int i = 0; i < K_PER_THREAD; ++i) {
-                z_vals[i] = z;
-            }
-        } else {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    acc += __shfl_down_sync(0xffffffff, acc, offset);
+  }
+  if (lane == 0) {
+    if (bias) acc += __bfloat162float(bias[n]);
+    out[n] = __float2bfloat16_rn(acc);
+  }
+}
+
+template <typename T, typename S, int BLOCK_N_GEMV>
+__global__ void matmul_awq_gemv_kernel_M_1(
+    const T* __restrict__ inp, const int32_t* __restrict__ qwt,
+    const S* __restrict__ scl, const int32_t* __restrict__ zos,
+    T* __restrict__ out, int K, int N, int group_size, int G_PADDED,
+    const T* __restrict__ bias) {
+  static_assert(BLOCK_N_GEMV % WARP_SIZE == 0, "BLOCK_N_GEMV must be a multiple of WARP_SIZE");
+  const int G = K / group_size;
+  const int K_PACKED = (K + PACK_FACTOR - 1) / PACK_FACTOR;
+  const int G_PACKED = (G + PACK_FACTOR - 1) / PACK_FACTOR;
+  const int warps_per_block = BLOCK_N_GEMV / WARP_SIZE;
+  const int warp_id = threadIdx.x / WARP_SIZE;
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int n = blockIdx.x * warps_per_block + warp_id;
+
+  extern __shared__ char sh_mem_raw[];
+  T* sh_inp = reinterpret_cast<T*>(sh_mem_raw);
+  for (int k_idx = threadIdx.x; k_idx < K; k_idx += BLOCK_N_GEMV) {
+    sh_inp[k_idx] = inp[k_idx];
+  }
+  __syncthreads();
+
+  if (n >= N) return;
+
+  float acc = 0.0f;
+  for (int k = lane; k < K; k += WARP_SIZE) {
+    const float iv = static_cast<float>(sh_inp[k]);
+    const int g = k / group_size;
+    const float scale_val = static_cast<float>(scl[static_cast<std::size_t>(n) * G_PADDED + g]);
+    const uint32_t packed_z = static_cast<uint32_t>(zos[static_cast<std::size_t>(n) * G_PACKED + g / PACK_FACTOR]);
+    const uint32_t z = (packed_z >> ((g % PACK_FACTOR) * BITS)) & 0xfU;
+    const uint32_t packed_w = static_cast<uint32_t>(qwt[static_cast<std::size_t>(n) * K_PACKED + k / PACK_FACTOR]);
+    const uint32_t w = (packed_w >> ((k % PACK_FACTOR) * BITS)) & 0xfU;
+    acc = __fmaf_rn(iv, (static_cast<float>(w) - static_cast<float>(z)) * scale_val, acc);
+  }
 
 #pragma unroll
-            for (int i = 0; i < K_PER_THREAD; ++i) {
-                z_vals[i] = 0;
-            }
-        }
-
-
-#pragma unroll
-        for (int i = 0; i < K_PER_THREAD; ++i) {
-            int current_k = k_thread_start + i;
-
-
-            if (current_k < K) {
-
-                float iv = __bfloat162float(sh_inp[current_k]);
-
-
-                int inner_k = current_k % PACK_FACTOR;
-                int shift_w = inner_k * BITS;
-                uint32_t w = (packed_w_val >> shift_w) & ((1 << BITS) - 1);
-
-
-                uint32_t z = z_vals[i];
-
-
-                float scale_val = static_cast<float>(current_s);
-                acc = __fmaf_rn(iv, (static_cast<float>(w) - static_cast<float>(z)) * scale_val, acc);
-            }
-
-        }
-    }
-
-
-#pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-        acc += __shfl_down_sync(0xFFFFFFFF, acc, offset);
-    }
-
-
-    if (lane == 0) {
-        if (bias) {
-            acc += __bfloat162float(bias[n]);
-        }
-        out[n] = __float2bfloat16_rn(acc);
-    }
+  for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+    acc += __shfl_down_sync(0xFFFFFFFF, acc, offset);
+  }
+  if (lane == 0) {
+    if (bias) acc += static_cast<float>(bias[n]);
+    out[n] = static_cast<T>(acc);
+  }
 }
 
 }  // namespace cuda_OP
@@ -608,37 +412,40 @@ template <typename T>
 void launch_awq(const ExecutionContext& context, TensorView<const T, 2> input,
                  const AwqLinearWeight<T>& weight, TensorView<T, 2> output) {
   const int rows = input.shape[0], features = weight.input_features, width = weight.output_features;
-  const int groups = features / weight.group_size;
-  const std::size_t scratch = static_cast<std::size_t>(features) * sizeof(T) +
-      8 * static_cast<std::size_t>(weight.padded_groups) * sizeof(T) +
-      8 * static_cast<std::size_t>((groups + 7) / 8) * sizeof(int32_t);
+  const std::size_t inp_smem = static_cast<std::size_t>(features) * sizeof(T);
   bool launched = false;
   if (rows == 1 && features % 8 == 0 && width % 8 == 0 &&
       reinterpret_cast<std::uintptr_t>(input.data) % 16 == 0 &&
       (!std::is_same_v<T, __nv_bfloat16> || weight.group_size % 8 == 0) &&
-      scratch <= context.shared_memory_limit) {
+      inp_smem <= context.shared_memory_limit) {
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      cuda_OP::matmul_awq_gemv_bf16_vectorized_kernel<256, T>
-          <<<(width + 7) / 8, 256, scratch, context.stream>>>(input.data, weight.qweight,
-              weight.scales, weight.zeros, output.data, features, width, weight.group_size,
-              weight.padded_groups, weight.bias);
+      constexpr int warps = 4;
+      cuda_OP::matmul_awq_gemv_bf16_v2_kernel<warps>
+          <<<(width + warps - 1) / warps, warps * 32, inp_smem, context.stream>>>(
+              input.data, weight.qweight, weight.scales, weight.zeros, output.data,
+              features, width, weight.group_size, weight.padded_groups, weight.bias);
     } else {
       cuda_OP::matmul_awq_gemv_kernel_M_1<T, T, 256>
-          <<<(width + 7) / 8, 256, scratch, context.stream>>>(input.data, weight.qweight,
-              weight.scales, weight.zeros, output.data, features, width, weight.group_size,
-              weight.padded_groups, weight.bias);
+          <<<(width + 7) / 8, 256, inp_smem, context.stream>>>(
+              input.data, weight.qweight, weight.scales, weight.zeros, output.data,
+              features, width, weight.group_size, weight.padded_groups, weight.bias);
     }
     launched = true;
   }
   if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-    if (!launched && rows > 1 && features >= 32 && features % 16 == 0 && groups % 8 == 0 &&
+    if (!launched && rows > 1 && features >= 32 && features % 32 == 0 &&
         reinterpret_cast<std::uintptr_t>(input.data) % 16 == 0) {
-      constexpr int BM = 32, BN = 128, BK = 16, WMMA_M = 16, WMMA_N = 16, WMMA_K = 16;
-      constexpr int WARPS = BM / WMMA_M * BN / WMMA_N;
-      cuda_OP::awq_gemm_kernel_mma<T, T, BM, BN, BK, WMMA_M, WMMA_N, WMMA_K, WARPS, 2, 1, 1>
-          <<<dim3((rows + BM - 1) / BM, (width + BN - 1) / BN), WARPS * 32, 0, context.stream>>>(
-              input.data, weight.qweight, weight.scales, weight.zeros, output.data,
-              rows, width, features, weight.group_size, weight.padded_groups, weight.bias);
+      constexpr int BM = 32, BN = 64;
+      const dim3 grid((rows + BM - 1) / BM, (width + BN - 1) / BN);
+      if (weight.group_size >= 8 && weight.group_size % 8 == 0) {
+        cuda_OP::awq_gemm_bf16_mma_bk32_kernel<true><<<grid, 256, 0, context.stream>>>(
+            input.data, weight.qweight, weight.scales, weight.zeros, output.data,
+            rows, width, features, weight.group_size, weight.padded_groups, weight.bias);
+      } else {
+        cuda_OP::awq_gemm_bf16_mma_bk32_kernel<false><<<grid, 256, 0, context.stream>>>(
+            input.data, weight.qweight, weight.scales, weight.zeros, output.data,
+            rows, width, features, weight.group_size, weight.padded_groups, weight.bias);
+      }
       launched = true;
     }
   }

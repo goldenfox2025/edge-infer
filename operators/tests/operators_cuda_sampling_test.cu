@@ -258,6 +258,43 @@ void invalid_sampling_preserves_output_test() {
     }
 }
 
+void large_vocab_fast_sampling_test() {
+    Context context;
+    constexpr std::size_t vocab = 65536;
+    std::vector<__nv_bfloat16> logits_h(vocab, __float2bfloat16(-8.0f));
+    // Place ties, NaNs and a clear top-k support across disjoint blocks.
+    logits_h[0] = __float2bfloat16(NAN);
+    logits_h[12345] = __float2bfloat16(5.0f);
+    logits_h[54321] = __float2bfloat16(5.0f);  // tie with 12345 -> 12345 must win greedy
+    logits_h[33333] = __float2bfloat16(4.0f);
+    logits_h[60000] = __float2bfloat16(3.5f);
+    Buffer<__nv_bfloat16> logits(vocab);
+    logits.upload(logits_h, context.stream);
+    Buffer<uint32_t> token(1);
+    Buffer<float> prob(1);
+    Buffer<curandState> state(1);
+    initialize_random_state<<<1, 1, 0, context.stream>>>(state.data, 424242);
+    const auto plan = op::cuda::prepare_sampling(context.execution, vocab);
+    Buffer<unsigned char> scratch(plan.total_bytes);
+
+    // Greedy must select lowest index among tied maxima (12345), ignoring NaN.
+    op::cuda::sample(context.execution, logits.rows(vocab), token.view(), prob.view(),
+                     scratch.view(), plan, 0.0f, 1.0f, 1, nullptr);
+    check(cudaStreamSynchronize(context.stream));
+    expect(token.download(context.stream)[0] == 12345 && prob.download(context.stream)[0] == 1.0f,
+           "large-vocab greedy sampling must break ties by lowest index and ignore NaN");
+
+    // Stochastic top_k=4 must only draw from {12345, 54321, 33333, 60000}.
+    for (int iter = 0; iter < 32; ++iter) {
+        op::cuda::sample(context.execution, logits.rows(vocab), token.view(), prob.view(),
+                         scratch.view(), plan, 1.0f, 1.0f, 4, state.data);
+        check(cudaStreamSynchronize(context.stream));
+        const uint32_t t = token.download(context.stream)[0];
+        expect(t == 12345 || t == 54321 || t == 33333 || t == 60000,
+               "large-vocab fast top-k sampling drew outside top-4 support");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -271,6 +308,7 @@ int main() {
         greedy_test<__nv_bfloat16>();
         distribution_and_private_scratch_test();
         invalid_sampling_preserves_output_test();
+        large_vocab_fast_sampling_test();
         std::cout << "operators_cuda_sampling_test passed\n";
     } catch (const std::exception& error) {
         std::cerr << "operators_cuda_sampling_test failed: " << error.what() << '\n';

@@ -45,7 +45,7 @@ if(EDGE_INFER_OPERATORS_ENABLE_CUDA)
     CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
   target_compile_options(operators_cuda PRIVATE
     $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CUDA>>:--use_fast_math>
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--extended-lambda;--threads=0;--maxrregcount=64>)
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--extended-lambda;--threads=0>)
 endif()
 
 if(BUILD_TESTING)

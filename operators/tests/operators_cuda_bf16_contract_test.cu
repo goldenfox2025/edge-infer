@@ -414,6 +414,136 @@ void test_small_angle_rope() {
   } catch (const std::out_of_range&) { rejected = true; }
   require(rejected, "Cached RoPE must reject positions beyond its table before launch");
 }
+
+void test_fused_primitives() {
+  constexpr size_t rows = 2, hidden = 128, n_heads = 2, n_kv_heads = 1, head_dim = 128;
+  constexpr size_t intermediate = 128, capacity = 8, pos_offset = 3, cache_offset = 2;
+  constexpr float eps = 1e-6f, theta = 10000.0f;
+
+  // 1. Fused add_rms_norm must be bit-identical to add + rms_norm in BF16.
+  std::vector<BF16> res_in(rows * hidden), delta_in(rows * hidden), w_in(hidden);
+  for (size_t i = 0; i < rows * hidden; ++i) {
+    res_in[i] = static_cast<BF16>(-0.9f + (i % 13) * 0.19f);
+    delta_in[i] = static_cast<BF16>(0.35f - (i % 9) * 0.11f);
+  }
+  for (size_t i = 0; i < hidden; ++i) w_in[i] = static_cast<BF16>(0.7f + (i % 5) * 0.13f);
+
+  Buffer<BF16> r_ref(rows * hidden), r_fused(rows * hidden), d_buf(rows * hidden),
+      w_buf(hidden), o_ref(rows * hidden), o_fused(rows * hidden);
+  upload(r_ref, res_in);
+  upload(r_fused, res_in);
+  upload(d_buf, delta_in);
+  upload(w_buf, w_in);
+  Stream stream;
+  const auto ctx = op::cuda::prepare_execution_context(nullptr, stream.value);
+  op::cuda::add<BF16>(ctx, {r_ref.data, rows * hidden}, {d_buf.data, rows * hidden},
+                      {r_ref.data, rows * hidden});
+  op::cuda::rms_norm<BF16>(ctx, {r_ref.data, rows * hidden}, {w_buf.data, hidden},
+                           {o_ref.data, rows * hidden}, rows, hidden, eps);
+  op::cuda::add_rms_norm<BF16>(ctx, {r_fused.data, rows * hidden}, {d_buf.data, rows * hidden},
+                               {w_buf.data, hidden}, {o_fused.data, rows * hidden}, rows, hidden, eps);
+  check(cudaStreamSynchronize(stream.value));
+  auto r_a = download(r_fused, rows * hidden), r_e = download(r_ref, rows * hidden);
+  auto o_a = download(o_fused, rows * hidden), o_e = download(o_ref, rows * hidden);
+  require(std::memcmp(r_a.data(), r_e.data(), rows * hidden * sizeof(BF16)) == 0,
+          "Fused add_rms_norm residual update differs from standalone add");
+  require(std::memcmp(o_a.data(), o_e.data(), rows * hidden * sizeof(BF16)) == 0,
+          "Fused add_rms_norm normalized output differs from standalone add + rms_norm");
+
+  // 2. Fused silu_multiply_split must be bit-identical to standalone silu_multiply.
+  std::vector<BF16> gu(rows * 2 * intermediate), g_sep(rows * intermediate), u_sep(rows * intermediate);
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t c = 0; c < intermediate; ++c) {
+      const BF16 gv = static_cast<BF16>(-3.5f + ((r * 37 + c) % 23) * 0.37f);
+      const BF16 uv = static_cast<BF16>(1.25f - ((r * 19 + c) % 17) * 0.21f);
+      gu[r * 2 * intermediate + c] = gv;
+      gu[r * 2 * intermediate + intermediate + c] = uv;
+      g_sep[r * intermediate + c] = gv;
+      u_sep[r * intermediate + c] = uv;
+    }
+  }
+  Buffer<BF16> d_gu(gu.size()), d_gs(g_sep.size()), d_us(u_sep.size()), d_so(g_sep.size()), d_ro(g_sep.size());
+  upload(d_gu, gu); upload(d_gs, g_sep); upload(d_us, u_sep);
+  op::cuda::silu_multiply<BF16>({d_gs.data, g_sep.size()}, {d_us.data, u_sep.size()},
+                                {d_ro.data, g_sep.size()}, stream.value);
+  op::cuda::silu_multiply_split<BF16>({d_gu.data, gu.size()}, {d_so.data, g_sep.size()},
+                                      rows, intermediate, stream.value);
+  check(cudaStreamSynchronize(stream.value));
+  auto s_a = download(d_so, g_sep.size()), s_e = download(d_ro, g_sep.size());
+  require(std::memcmp(s_a.data(), s_e.data(), g_sep.size() * sizeof(BF16)) == 0,
+          "Fused silu_multiply_split differs from standalone silu_multiply");
+
+  // 3. Fused qk_rope_store_kv must be bit-identical to standalone norm + rope + store_kv.
+  constexpr size_t q_dim = n_heads * head_dim, kv_dim = n_kv_heads * head_dim;
+  constexpr size_t qkv_dim = q_dim + 2 * kv_dim;
+  std::vector<BF16> qkv_h(rows * qkv_dim), q_h(rows * q_dim), k_h(rows * kv_dim), v_h(rows * kv_dim);
+  for (size_t r = 0; r < rows; ++r) {
+    for (size_t c = 0; c < q_dim; ++c) {
+      q_h[r * q_dim + c] = static_cast<BF16>(-1.1f + ((r * 11 + c) % 19) * 0.13f);
+      qkv_h[r * qkv_dim + c] = q_h[r * q_dim + c];
+    }
+    for (size_t c = 0; c < kv_dim; ++c) {
+      k_h[r * kv_dim + c] = static_cast<BF16>(0.8f - ((r * 7 + c) % 17) * 0.11f);
+      v_h[r * kv_dim + c] = static_cast<BF16>(-0.4f + ((r * 13 + c) % 21) * 0.09f);
+      qkv_h[r * qkv_dim + q_dim + c] = k_h[r * kv_dim + c];
+      qkv_h[r * qkv_dim + q_dim + kv_dim + c] = v_h[r * kv_dim + c];
+    }
+  }
+  std::vector<BF16> qw_h(head_dim), kw_h(head_dim);
+  for (size_t i = 0; i < head_dim; ++i) {
+    qw_h[i] = static_cast<BF16>(0.85f + (i % 7) * 0.07f);
+    kw_h[i] = static_cast<BF16>(0.95f - (i % 5) * 0.06f);
+  }
+  std::vector<float> rope_h(capacity * head_dim);
+  for (size_t p = 0; p < capacity; ++p)
+    for (size_t i = 0; i < head_dim / 2; ++i) {
+      const float angle = static_cast<float>(p) / std::pow(theta, 2.0f * i / head_dim);
+      rope_h[p * head_dim + 2 * i] = std::sin(angle);
+      rope_h[p * head_dim + 2 * i + 1] = std::cos(angle);
+    }
+  Buffer<BF16> d_qkv(qkv_h.size()), d_q_ref(q_h.size()), d_k_ref(k_h.size()), d_v_ref(v_h.size()),
+      d_q_fus(q_h.size()), d_qw(head_dim), d_kw(head_dim),
+      d_kc_ref(capacity * kv_dim), d_vc_ref(capacity * kv_dim),
+      d_kc_fus(capacity * kv_dim), d_vc_fus(capacity * kv_dim);
+  Buffer<float> d_rope(rope_h.size());
+  upload(d_qkv, qkv_h); upload(d_q_ref, q_h); upload(d_k_ref, k_h); upload(d_v_ref, v_h);
+  upload(d_qw, qw_h); upload(d_kw, kw_h); upload(d_rope, rope_h);
+  const std::vector<BF16> zeros_kv(capacity * kv_dim, BF16{0.0f});
+  upload(d_kc_ref, zeros_kv); upload(d_vc_ref, zeros_kv);
+  upload(d_kc_fus, zeros_kv); upload(d_vc_fus, zeros_kv);
+
+  op::cuda::rms_norm<BF16>(ctx, {d_q_ref.data, q_h.size()}, {d_qw.data, head_dim},
+                           {d_q_ref.data, q_h.size()}, rows * n_heads, head_dim, eps);
+  op::cuda::rms_norm<BF16>(ctx, {d_k_ref.data, k_h.size()}, {d_kw.data, head_dim},
+                           {d_k_ref.data, k_h.size()}, rows * n_kv_heads, head_dim, eps);
+  op::cuda::rope_precomputed<BF16>(ctx, {d_q_ref.data, {rows, n_heads, head_dim}, {q_dim, head_dim, 1}},
+                                   {d_rope.data, {capacity, head_dim}, {head_dim, 1}}, pos_offset);
+  op::cuda::rope_precomputed<BF16>(ctx, {d_k_ref.data, {rows, n_kv_heads, head_dim}, {kv_dim, head_dim, 1}},
+                                   {d_rope.data, {capacity, head_dim}, {head_dim, 1}}, pos_offset);
+  op::cuda::store_kv<BF16>(ctx, {d_k_ref.data, {rows, kv_dim}, {kv_dim, 1}},
+                           {d_kc_ref.data, {capacity, kv_dim}, {kv_dim, 1}}, cache_offset);
+  op::cuda::store_kv<BF16>(ctx, {d_v_ref.data, {rows, kv_dim}, {kv_dim, 1}},
+                           {d_vc_ref.data, {capacity, kv_dim}, {kv_dim, 1}}, cache_offset);
+
+  op::cuda::qk_rope_store_kv<BF16>(
+      ctx, {d_qkv.data, {rows, qkv_dim}, {qkv_dim, 1}},
+      {d_q_fus.data, {rows, q_dim}, {q_dim, 1}},
+      {d_kc_fus.data, {capacity, kv_dim}, {kv_dim, 1}},
+      {d_vc_fus.data, {capacity, kv_dim}, {kv_dim, 1}},
+      {d_qw.data, {head_dim}, {1}}, {d_kw.data, {head_dim}, {1}},
+      {d_rope.data, {capacity, head_dim}, {head_dim, 1}},
+      n_heads, n_kv_heads, head_dim, eps, pos_offset, cache_offset);
+  check(cudaStreamSynchronize(stream.value));
+  auto qf = download(d_q_fus, q_h.size()), qr = download(d_q_ref, q_h.size());
+  auto kf = download(d_kc_fus, capacity * kv_dim), kr = download(d_kc_ref, capacity * kv_dim);
+  auto vf = download(d_vc_fus, capacity * kv_dim), vr = download(d_vc_ref, capacity * kv_dim);
+  require(std::memcmp(qf.data(), qr.data(), q_h.size() * sizeof(BF16)) == 0,
+          "Fused qk_rope_store_kv Q output differs from standalone sequence");
+  require(std::memcmp(kf.data(), kr.data(), capacity * kv_dim * sizeof(BF16)) == 0,
+          "Fused qk_rope_store_kv K cache differs from standalone sequence");
+  require(std::memcmp(vf.data(), vr.data(), capacity * kv_dim * sizeof(BF16)) == 0,
+          "Fused qk_rope_store_kv V cache differs from standalone sequence");
+}
 }  // namespace
 
 int main() {
@@ -428,7 +558,8 @@ int main() {
     test_silu_multiply<float>();
     test_silu_negative_tail<float>();
     test_silu_negative_tail<BF16>();
-    std::cout << "BF16 RMSNorm, RoPE and fused SiLU multiply rounding contracts passed\n";
+    test_fused_primitives();
+    std::cout << "BF16 RMSNorm, RoPE, fused SiLU, add_rms_norm and qk_rope_store_kv contracts passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
