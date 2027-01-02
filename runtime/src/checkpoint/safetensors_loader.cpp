@@ -1,4 +1,5 @@
 #include "checkpoint/safetensors_loader.hpp"
+#include "decoder_key_map.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -162,84 +163,8 @@ __nv_bfloat16 float_to_bf16_host(float f) {
   return out;
 }
 
-// Mirror bindings/python/include/decoder_weight_mapper.hpp exact naming contract.
-enum class KeyKind { Dense, Norm, Bias, Packed, Scale, Zero };
-struct MappedKey {
-  std::string name;
-  KeyKind kind;
-  bool transpose = false;
-};
-
-MappedKey map_projection(const std::string& source, const std::string& name,
-                         const std::string& bias_name, const std::string& suffix) {
-  if (suffix == "weight") return {name, KeyKind::Dense, true};
-  if (suffix == "bias") return {bias_name, KeyKind::Bias, false};
-  if (suffix == "qweight") return {name, KeyKind::Packed, false};
-  if (suffix == "scales") return {name, KeyKind::Scale, false};
-  if (suffix == "qzeros") return {name, KeyKind::Zero, false};
-  throw std::invalid_argument("Unsupported decoder weight key: " + source);
-}
-
-MappedKey parse_decoder_key(const std::string& source, bool qk_norm, size_t n_layers) {
-  if (source == "model.embed_tokens.weight") {
-    return {"token_embeddings.weight", KeyKind::Dense, false};
-  }
-  if (source == "model.norm.weight") {
-    return {"rms_out_w", KeyKind::Norm, false};
-  }
-  for (const char* hp : {"lm_head.", "model.lm_head."}) {
-    const std::string prefix(hp);
-    if (source.compare(0, prefix.size(), prefix) == 0) {
-      return map_projection(source, "lm_head", "lm_head.bias", source.substr(prefix.size()));
-    }
-  }
-  const std::string prefix = "model.layers.";
-  if (source.compare(0, prefix.size(), prefix) != 0) {
-    throw std::invalid_argument("Unsupported decoder weight key: " + source);
-  }
-  const auto dot = source.find('.', prefix.size());
-  const auto idx_str = source.substr(prefix.size(), dot - prefix.size());
-  if (dot == std::string::npos || idx_str.empty() ||
-      idx_str.find_first_not_of("0123456789") != std::string::npos ||
-      (idx_str.size() > 1 && idx_str.front() == '0')) {
-    throw std::invalid_argument("Malformed decoder layer index: " + source);
-  }
-  size_t layer = 0;
-  for (char ch : idx_str) {
-    const size_t d = static_cast<size_t>(ch - '0');
-    if (layer > (static_cast<size_t>(std::numeric_limits<int>::max()) - d) / 10) {
-      throw std::invalid_argument("Decoder layer index out of range: " + source);
-    }
-    layer = layer * 10 + d;
-  }
-  if (n_layers && layer >= n_layers) {
-    throw std::invalid_argument("Decoder weight layer exceeds configuration: " + source);
-  }
-  const std::string suffix = source.substr(dot + 1);
-  const std::string num = std::to_string(layer);
-  if (suffix == "input_layernorm.weight") return {"rms_att_w" + num, KeyKind::Norm, false};
-  if (suffix == "post_attention_layernorm.weight") return {"rms_ffn_w" + num, KeyKind::Norm, false};
-  if (qk_norm && suffix == "self_attn.q_norm.weight") return {"q_norm" + num, KeyKind::Norm, false};
-  if (qk_norm && suffix == "self_attn.k_norm.weight") return {"k_norm" + num, KeyKind::Norm, false};
-  const auto ext = suffix.rfind('.');
-  if (ext != std::string::npos) {
-    const std::string base = suffix.substr(0, ext);
-    const std::string fmt = suffix.substr(ext + 1);
-    const std::pair<const char*, const char*> projs[] = {
-        {"self_attn.q_proj", "wq"},   {"self_attn.k_proj", "wk"},
-        {"self_attn.v_proj", "wv"},   {"self_attn.o_proj", "wo"},
-        {"mlp.gate_proj", "w_gate"},  {"mlp.up_proj", "w_up"},
-        {"mlp.down_proj", "w_down"},
-    };
-    for (const auto& p : projs) {
-      if (base == p.first) {
-        return map_projection(source, std::string(p.second) + num,
-                              "layers." + num + "." + base + ".bias", fmt);
-      }
-    }
-  }
-  throw std::invalid_argument("Unsupported decoder weight key: " + source);
-}
+using KeyKind = DecoderKeyKind;
+using MappedKey = MappedDecoderKey;
 
 int parse_awq_group_size(const JsonValue& config) {
   int group = 0;

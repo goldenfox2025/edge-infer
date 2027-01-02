@@ -25,6 +25,8 @@ if(EDGE_INFER_OPERATORS_ENABLE_CUDA)
   find_package(CUDAToolkit REQUIRED)
   add_library(operators_cuda STATIC
     src/cuda/execution.cu
+    src/cuda/rope_kv_cuda.cu
+    src/cuda/sampling_cuda.cu
     src/cuda/conditioning.cu
     src/cuda/random.cu
     src/cuda/add_cuda.cu

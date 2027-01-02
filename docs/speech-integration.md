@@ -75,7 +75,7 @@ The first parity check uses four selected real text rows, four rows from each
 codec table and complete text projection weights from the pinned Base checkpoint.
 This validates conditioning, not prompt construction, transformer inference,
 voice cloning or waveform quality. Results and commands are in the
-[validation record](validation-qwen-tts-2026-10-04.md).
+[archived conditioning validation record](archive/validation-qwen-tts-2026-10-04.md).
 
 ## Component boundary
 
@@ -131,7 +131,8 @@ before using it as an optimization; preserve the recorded MRoPE configuration.
      to plain RoPE).
    - Implemented `QwenTtsModel` & `QwenTtsSession`
      (`runtime/include/speech/qwen_tts_engine.hpp`,
-     `runtime/src/speech/qwen_tts_engine.cpp`), loading `Qwen3-TTS-12Hz-0.6B-CustomVoice`
+     `runtime/src/speech/qwen_tts_model.cpp`,
+     `runtime/src/speech/qwen_tts_session.cpp`), loading `Qwen3-TTS-12Hz-0.6B-CustomVoice`
      directly via zero-copy `mmap` safetensors. The 622 MiB `text_embedding`
      table stays host-mmap resident (0 MiB VRAM), keeping total native GPU
      weight storage at **1134.2 MiB**.

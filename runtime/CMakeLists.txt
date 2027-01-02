@@ -31,7 +31,8 @@ add_library(inference_runtime STATIC
   src/qwen3.cpp
   src/speculative_decoder.cpp
   src/speech/qwen_tts_conditioning.cpp
-  src/speech/qwen_tts_engine.cpp
+  src/speech/qwen_tts_model.cpp
+  src/speech/qwen_tts_session.cpp
 )
 add_library(EdgeInfer::runtime ALIAS inference_runtime)
 target_include_directories(inference_runtime PUBLIC

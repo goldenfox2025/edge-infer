@@ -90,8 +90,8 @@ and provenance as the original run; `--prompt-ids` can assert recorded prompt
 identity. The new record retains the original manifest hash and failure state.
 It uses the original strict reference tolerance and separate bit-exact native
 reset/replay and eager/Graph prefill gates. Token agreement cannot replace a
-failed full-logit comparison; the [validation record](../docs/validation-2026-10-06.md)
-contains the current failure and full reproduction arguments.
+failed full-logit comparison; the [archived validation record](../docs/archive/validation-2026-10-06.md)
+contains the historical comparison and full reproduction arguments.
 
 Run the artifact falsification tests with NumPy and no model or GPU:
 

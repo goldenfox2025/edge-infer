@@ -14,14 +14,15 @@
 #include <utility>
 #include <vector>
 
+#include "decoder_key_map.hpp"
 #include "weight_processor_utils.hpp"
 
 // Resolve the common Hugging Face dense-decoder schema at model preparation.
 // This mapper has no role in execution or operator dispatch.
 namespace decoder_weight_mapper {
 
-enum class Kind { Dense, Norm, Bias, Packed, Scale, Zero };
-struct Entry { std::string name; Kind kind; bool transpose = false; };
+using Kind = edge_infer::checkpoint::DecoderKeyKind;
+using Entry = edge_infer::checkpoint::MappedDecoderKey;
 
 inline std::string lowercase(py::handle value, const char* name) {
     if (!py::isinstance<py::str>(value))
@@ -103,62 +104,11 @@ inline py::dict admit(const py::dict& config, const py::dict& source) {
 
 inline Entry projection(const std::string& source, const std::string& name,
                         const std::string& bias_name, const std::string& suffix) {
-    if (suffix == "weight") return {name, Kind::Dense, true};
-    if (suffix == "bias") return {bias_name, Kind::Bias};
-    if (suffix == "qweight") return {name, Kind::Packed};
-    if (suffix == "scales") return {name, Kind::Scale};
-    if (suffix == "qzeros") return {name, Kind::Zero};
-    throw std::invalid_argument("Unsupported decoder weight key: " + source);
+    return edge_infer::checkpoint::map_decoder_projection(source, name, bias_name, suffix);
 }
 
 inline Entry parse(const std::string& source, bool qk_norm, size_t n_layers = 0) {
-    if (source == "model.embed_tokens.weight") return {"token_embeddings.weight", Kind::Dense};
-    if (source == "model.norm.weight") return {"rms_out_w", Kind::Norm};
-    for (const char* head_prefix : {"lm_head.", "model.lm_head."}) {
-        const std::string prefix(head_prefix);
-        if (source.compare(0, prefix.size(), prefix) == 0)
-            return projection(source, "lm_head", "lm_head.bias", source.substr(prefix.size()));
-    }
-    const std::string prefix = "model.layers.";
-    if (source.compare(0, prefix.size(), prefix) != 0)
-        throw std::invalid_argument("Unsupported decoder weight key: " + source);
-    const auto end = source.find('.', prefix.size());
-    const auto index = source.substr(prefix.size(), end - prefix.size());
-    if (end == std::string::npos || index.empty() ||
-        index.find_first_not_of("0123456789") != std::string::npos ||
-        (index.size() > 1 && index.front() == '0'))
-        throw std::invalid_argument("Malformed decoder layer index: " + source);
-    size_t layer = 0;
-    for (const char digit : index) {
-        const size_t value = static_cast<size_t>(digit - '0');
-        if (layer > (static_cast<size_t>(std::numeric_limits<int>::max()) - value) / 10)
-            throw std::invalid_argument("Decoder layer index exceeds the supported range: " + source);
-        layer = layer * 10 + value;
-    }
-    if (n_layers && layer >= n_layers)
-        throw std::invalid_argument("Decoder weight layer exceeds configuration: " + source);
-    const auto suffix = source.substr(end + 1);
-    const auto number = std::to_string(layer);
-    if (suffix == "input_layernorm.weight") return {"rms_att_w" + number, Kind::Norm};
-    if (suffix == "post_attention_layernorm.weight") return {"rms_ffn_w" + number, Kind::Norm};
-    if (qk_norm && suffix == "self_attn.q_norm.weight") return {"q_norm" + number, Kind::Norm};
-    if (qk_norm && suffix == "self_attn.k_norm.weight") return {"k_norm" + number, Kind::Norm};
-    const auto extension = suffix.rfind('.');
-    if (extension != std::string::npos) {
-        const auto base = suffix.substr(0, extension), format = suffix.substr(extension + 1);
-        const std::pair<const char*, const char*> projections[] = {
-            {"self_attn.q_proj", "wq"}, {"self_attn.k_proj", "wk"},
-            {"self_attn.v_proj", "wv"}, {"self_attn.o_proj", "wo"},
-            {"mlp.gate_proj", "w_gate"}, {"mlp.up_proj", "w_up"},
-            {"mlp.down_proj", "w_down"}
-        };
-        for (const auto& item : projections) {
-            if (base == item.first)
-                return projection(source, std::string(item.second) + number,
-                                  "layers." + number + "." + base + ".bias", format);
-        }
-    }
-    throw std::invalid_argument("Unsupported decoder weight key: " + source);
+    return edge_infer::checkpoint::parse_decoder_key(source, qk_norm, n_layers);
 }
 
 template <typename T> using Parameters = std::unordered_map<std::string, Tensor<T>>;
